@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -205,7 +205,9 @@ CREATE TABLE IF NOT EXISTS events (
   last_error    TEXT,
   started_at    TEXT,
   finished_at   TEXT,
-  model         TEXT
+  model         TEXT,
+  crash_count   INTEGER NOT NULL DEFAULT 0,
+  resume_on_start INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS events_state_received
@@ -683,6 +685,14 @@ class Database:
             self._conn.execute("ALTER TABLE events ADD COLUMN model TEXT")
         if "available_at" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN available_at TEXT")
+        if "crash_count" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN crash_count INTEGER NOT NULL DEFAULT 0")
+        if "resume_on_start" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN resume_on_start INTEGER NOT NULL DEFAULT 0")
+            # Older versions could leave either kind of interruption running.
+            # Give those deliveries one immediate resume to preserve upgrades.
+            self._conn.execute("UPDATE events SET resume_on_start=1 WHERE state='running'")
+
         # Run telemetry, written once per run by the worker from `RunStats`.
         # Kept on `events` (not a side table): one row per run already exists
         # here, the dashboard reads these rows anyway, and the columns stay
@@ -783,7 +793,8 @@ class Database:
             if row is None:
                 return None
             conn.execute(
-                "UPDATE events SET state='running', attempts=attempts+1, started_at=? WHERE delivery_id=?",
+                "UPDATE events SET state='running', attempts=attempts+1, resume_on_start=0, started_at=? "
+                "WHERE delivery_id=?",
                 (now, row["delivery_id"]),
             )
             return EventRow(
@@ -1033,13 +1044,37 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def reset_stuck_running(self) -> int:
-        """Recover events that were running at shutdown."""
+    def mark_event_for_resume(self, delivery_id: str) -> None:
+        """Allow a deliberately interrupted running delivery to resume without backoff."""
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE events SET state='queued', available_at=NULL WHERE state='running'",
+            self._conn.execute(
+                "UPDATE events SET resume_on_start=1 WHERE delivery_id=? AND state='running'",
+                (delivery_id,),
             )
-            return cur.rowcount
+
+    def reset_stuck_running(self, *, max_retries: int, retry_delay_seconds: Callable[[int], float]) -> int:
+        """Resolve running deliveries at boot, budgeting only abrupt orchestrator exits."""
+        with self._txn() as conn:
+            resumed = conn.execute(
+                "UPDATE events SET state='queued', available_at=NULL, resume_on_start=0 "
+                "WHERE state='running' AND resume_on_start=1"
+            ).rowcount
+            crashed = conn.execute("SELECT delivery_id, crash_count FROM events WHERE state='running'").fetchall()
+            for row in crashed:
+                crash_count = row["crash_count"] + 1
+                error = f"Orchestrator exited while the event was running (crash {crash_count})"
+                if crash_count <= max_retries:
+                    state, available_at, finished_at = "queued", _utc_after(retry_delay_seconds(crash_count)), None
+                    error += "; retry scheduled"
+                else:
+                    state, available_at, finished_at = "failed", None, _utcnow()
+                    error += "; crash retry budget exhausted"
+                conn.execute(
+                    "UPDATE events SET state=?, crash_count=?, last_error=?, available_at=?, finished_at=? "
+                    "WHERE delivery_id=?",
+                    (state, crash_count, error, available_at, finished_at, row["delivery_id"]),
+                )
+            return resumed + len(crashed)
 
     def list_events(self, *, limit: int = 50) -> list[EventRow]:
         with self._lock:
@@ -1498,7 +1533,8 @@ class Database:
                 (pr_number, _utcnow(), key),
             )
 
-    def set_issue_classification(self, key: str, classification: str) -> None:
+    def set_issue_classification(self, key: str, classification: str | None) -> None:
+        """Record the triage primary type; `None` clears it so the next triage starts fresh."""
         with self._lock:
             self._conn.execute(
                 "UPDATE issues SET classification=?, updated_at=? WHERE key=?",
@@ -2512,8 +2548,10 @@ class Database:
         numbers: Iterable[int] = (),
         limit: int = 10,
     ) -> list[IssueIndexEntry]:
-        """Query the local index. Keywords go through FTS5 (bm25-ranked, AND
-        semantics); the remaining filters are exact. With no keywords, results
+        """Query the local index. Keywords go through FTS5 with OR semantics,
+        bm25-ranked with title hits weighted 3x, so rows matching more and
+        rarer terms come first and one absent synonym never empties the
+        result; the remaining filters are exact. With no keywords, results
         order by `updated_at` descending. Bare numeric tokens (`494`) bypass
         FTS — the FTS index only covers title/body — and match `number`
         exactly, OR-ed with any text match so `is:pr 494` still finds PR #494
@@ -2544,7 +2582,7 @@ class Database:
                 # Exact number hits come first (most relevant), then FTS text
                 # hits not already included. Two simple queries beat one clever
                 # JOIN: the FTS `MATCH` clause cannot OR against `i.number`.
-                match = " ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
                 placeholders = ", ".join("?" for _ in wanted)
                 by_number = self._conn.execute(
                     f"SELECT i.* FROM issue_index i WHERE {base_conds} AND i.number IN ({placeholders}) "
@@ -2555,18 +2593,18 @@ class Database:
                 by_text = self._conn.execute(
                     "SELECT i.* FROM issue_index_fts f JOIN issue_index i ON i.rowid = f.rowid "
                     f"WHERE issue_index_fts MATCH ? AND {base_conds} "
-                    "ORDER BY bm25(issue_index_fts) LIMIT ?",
+                    "ORDER BY bm25(issue_index_fts, 3.0, 1.0) LIMIT ?",
                     (match, *params, limit),
                 ).fetchall()
                 rows = list(by_number) + [r for r in by_text if r["number"] not in seen]
                 return [_index_entry_from_row(row) for row in rows[:limit]]
             if terms:
                 # Quote every term so reporter text can never inject FTS5 syntax.
-                match = " ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
                 sql = (
                     "SELECT i.* FROM issue_index_fts f JOIN issue_index i ON i.rowid = f.rowid "
                     f"WHERE issue_index_fts MATCH ? AND {base_conds} "
-                    "ORDER BY bm25(issue_index_fts) LIMIT ?"
+                    "ORDER BY bm25(issue_index_fts, 3.0, 1.0) LIMIT ?"
                 )
                 rows = self._conn.execute(sql, (match, *params, limit)).fetchall()
             elif wanted:

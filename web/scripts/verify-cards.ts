@@ -3,25 +3,23 @@
  * CarterOmp Lifecycle Cards Verification Harness.
  * Drives headless Chrome to assert layout, contrast, interactions, and edge cases.
  */
-import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { StatusResponse } from "../src/types";
+import {
+  DARK_PALETTE,
+  LIGHT_PALETTE,
+  VIEWPORT,
+  applyTheme,
+  clickCardCancel,
+  loadPuppeteer,
+  measureCardContrast,
+  resolveChrome,
+} from "./chrome-harness";
 
-const VIEWPORT = { width: 1280, height: 720, deviceScaleFactor: 1 } as const;
 const dirname = path.dirname(fileURLToPath(import.meta.url));
-// Optional browser driver: static import would make routine Yarn commands require it.
-const PUPPETEER_MODULE: string = "puppeteer-core";
-
-async function loadPuppeteer() {
-  try {
-    return (await import(PUPPETEER_MODULE)).default;
-  } catch (error) {
-    throw new Error('This verifier requires the optional "puppeteer-core" dependency. Install it to run this script.', { cause: error });
-  }
-}
 type InterceptedRequest = {
   continue(): void;
   headers(): Record<string, string>;
@@ -39,44 +37,6 @@ interface CheckResult {
 }
 
 const results: CheckResult[] = [];
-
-// Resolve a Chrome/Chromium binary. Walks the explicit path, PATH lookups, and
-// well-known absolute locations; each candidate is confirmed with fs.stat so a
-// directory or stale entry never wins.
-async function resolveChrome(explicit: string | undefined): Promise<string> {
-  const candidates: string[] = [];
-  const fromEnv = explicit ?? process.env.PUPPETEER_EXECUTABLE_PATH ?? process.env.CHROME_PATH;
-  if (fromEnv) candidates.push(fromEnv);
-  for (const name of ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "chrome"]) {
-    for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
-      const candidate = path.join(directory, name);
-      try {
-        await fs.access(candidate, constants.X_OK);
-        candidates.push(candidate);
-        break;
-      } catch {
-        // not on PATH — try the next directory
-      }
-    }
-  }
-  candidates.push(
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/snap/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  );
-  for (const candidate of candidates) {
-    try {
-      const stat = await fs.stat(candidate);
-      if (stat.isFile()) return candidate;
-    } catch {
-      // not present — try the next candidate
-    }
-  }
-  throw new Error("No Chrome/Chromium found. Pass --chrome <path> or set PUPPETEER_EXECUTABLE_PATH.");
-}
 
 const baseStatus: StatusResponse = {
   runtime: {
@@ -464,20 +424,13 @@ async function main(): Promise<void> {
   });
   await page.screenshot({ path: path.join(outDir, "shots/empty-dark.png") });
 
-  // Helper for applying theme
-  const applyTheme = async (themeName: "dark" | "light") => {
-    await page.evaluate((theme) => {
-      localStorage.setItem("omp-carter_omp-theme", theme);
-      document.documentElement.dataset.theme = theme;
-      document.documentElement.style.colorScheme = theme;
-    }, themeName);
-    await page.reload({ waitUntil: "networkidle0" });
-  };
+  // Theme switching goes through the shared harness so both scripts persist
+  // the console's theme key before reloading.
 
   // 3. Populated state - Dark Theme
   statusMock = populatedStatus;
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await applyTheme("dark");
+  await applyTheme(page, "dark");
 
   const cards = await page.evaluate(() => {
     const elements = document.querySelectorAll(".rmp-card");
@@ -624,81 +577,14 @@ async function main(): Promise<void> {
     ok: terminalLeakKeys.length === 0,
     detail: `Terminal/superseded card keys: ${terminalLeakKeys.join(", ") || "none"}`,
   });
-  const debugTextContrast = await page.evaluate(() => {
-    const getLuminance = (str: string): number => {
-      const s = str.trim().toLowerCase();
-      if (s.startsWith("lab")) {
-        const m = s.match(/lab\(([\d.]+)\s+([\d.-]+)\s+([\d.-]+)/);
-        if (m) {
-          const L = parseFloat(m[1]);
-          return L > 8 ? Math.pow((L + 16) / 116, 3) : L / 903.3;
-        }
-      }
-      const mRgb = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      if (mRgb) {
-        const r = parseInt(mRgb[1]), g = parseInt(mRgb[2]), b = parseInt(mRgb[3]);
-        const a = [r, g, b].map(v => {
-          v /= 255;
-          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-        });
-        return a[0] * 0.2126 + a[1] * 0.7152 + a[2] * 0.0722;
-      }
-      return 0;
-    };
-
-    const getContrast = (c1: string, c2: string): number => {
-      const lum1 = getLuminance(c1);
-      const lum2 = getLuminance(c2);
-      return (Math.max(lum1, lum2) + 0.05) / (Math.min(lum1, lum2) + 0.05);
-    };
-
-    const getBgColor = (el: Element, fallback = "lab(15 0 0)"): string => {
-      let cur: Element | null = el;
-      while (cur) {
-        const bg = window.getComputedStyle(cur).backgroundColor;
-        if (bg && bg !== "transparent" && !bg.includes("rgba(0, 0, 0, 0)")) {
-          return bg;
-        }
-        cur = cur.parentElement;
-      }
-      return fallback;
-    };
-
-    const meta = document.querySelector(".rmp-card-meta");
-    const label = document.querySelector(".rmp-step-label");
-    const error = document.querySelector(".rmp-card-error");
-    const pill = document.querySelector(".pill");
-
-    const getElDetails = (el: Element | null) => {
-      if (!el) return null;
-      const fg = window.getComputedStyle(el).color;
-      const bg = getBgColor(el);
-      const ratio = getContrast(fg, bg);
-      return {
-        tag: el.tagName,
-        class: el.className,
-        text: el.textContent?.trim()?.slice(0, 30),
-        fgStr: fg,
-        bgStr: bg,
-        ratio
-      };
-    };
-
-    return {
-      meta: getElDetails(meta),
-      label: getElDetails(label),
-      error: getElDetails(error),
-      pill: getElDetails(pill),
-    };
-  });
-  console.log("Contrast diagnostics (dark theme):", JSON.stringify(debugTextContrast, null, 2));
+  const darkContrast = await page.evaluate(measureCardContrast, DARK_PALETTE);
+  console.log("Contrast diagnostics (dark theme):", JSON.stringify(darkContrast.samples, null, 2));
 
   // Contrast & structural checks (dark theme)
-  const structuralCheck = await page.evaluate(() => {
+  const borderShadowOk = await page.evaluate(() => {
     const cards = Array.from(document.querySelectorAll(".rmp-card"));
-    
     // borders and shadows
-    const borderShadowOk = cards.every(el => {
+    return cards.every(el => {
       const style = window.getComputedStyle(el);
       const radius = style.borderRadius;
       const shadow = style.boxShadow;
@@ -706,154 +592,30 @@ async function main(): Promise<void> {
       const br = parseFloat(style.borderRightWidth);
       return radius === "8px" && (shadow === "none" || shadow.includes("0px 0px 0px") || shadow === "") && bl <= 1.05 && br <= 1.05;
     });
-
-    const getLuminance = (str: string): number => {
-      const s = str.trim().toLowerCase();
-      if (s.startsWith("lab")) {
-        const m = s.match(/lab\(([\d.]+)\s+([\d.-]+)\s+([\d.-]+)/);
-        if (m) {
-          const L = parseFloat(m[1]);
-          return L > 8 ? Math.pow((L + 16) / 116, 3) : L / 903.3;
-        }
-      }
-      const mRgb = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      if (mRgb) {
-        const r = parseInt(mRgb[1]), g = parseInt(mRgb[2]), b = parseInt(mRgb[3]);
-        const a = [r, g, b].map(v => {
-          v /= 255;
-          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-        });
-        return a[0] * 0.2126 + a[1] * 0.7152 + a[2] * 0.0722;
-      }
-      return 0;
-    };
-
-    const getContrast = (c1: string, c2: string): number => {
-      const lum1 = getLuminance(c1);
-      const lum2 = getLuminance(c2);
-      return (Math.max(lum1, lum2) + 0.05) / (Math.min(lum1, lum2) + 0.05);
-    };
-
-    const getBgColor = (el: Element): string => {
-      let cur: Element | null = el;
-      while (cur) {
-        const bg = window.getComputedStyle(cur).backgroundColor;
-        if (bg && bg !== "transparent" && !bg.includes("rgba(0, 0, 0, 0)")) {
-          return bg;
-        }
-        cur = cur.parentElement;
-      }
-      return "lab(15 0 0)";
-    };
-
-    const metaElements = Array.from(document.querySelectorAll(".rmp-card-meta"));
-    const labelElements = Array.from(document.querySelectorAll(".rmp-step-label"));
-    const errorElements = Array.from(document.querySelectorAll(".rmp-card-error"));
-    const pillElements = Array.from(document.querySelectorAll(".pill"));
-
-    const textElements = [...metaElements, ...labelElements, ...errorElements];
-    const textContrastOk = textElements.every(el => {
-      const fg = window.getComputedStyle(el).color;
-      const bg = getBgColor(el);
-      const ratio = getContrast(fg, bg);
-      return ratio >= 4.5;
-    });
-
-    const pillContrastOk = pillElements.every(el => {
-      const fg = window.getComputedStyle(el).color;
-      const bg = getBgColor(el);
-      const ratio = getContrast(fg, bg);
-      return ratio >= 3.0;
-    });
-
-    return { borderShadowOk, textContrastOk, pillContrastOk };
   });
 
   results.push({
     name: "dark-theme-structural",
-    ok: structuralCheck.borderShadowOk,
+    ok: borderShadowOk,
     detail: "Computed borderRadius, boxShadow, and border widths match constraints.",
   });
 
   results.push({
     name: "dark-theme-text-contrast",
-    ok: structuralCheck.textContrastOk,
+    ok: darkContrast.textContrastOk,
     detail: "Text elements meta/label/error contrast ratio >= 4.5 against card backgrounds.",
   });
 
   results.push({
     name: "dark-theme-pill-contrast",
-    ok: structuralCheck.pillContrastOk,
+    ok: darkContrast.pillContrastOk,
     detail: "Pill elements contrast ratio >= 3.0 against card backgrounds.",
   });
 
-  await page.screenshot({ path: path.join(outDir, "shots/populated-dark-replay.png") });
-
   // 4. Populated state - Light Theme
-  await applyTheme("light");
+  await applyTheme(page, "light");
 
-  const lightThemeChecks = await page.evaluate(() => {
-    const getLuminance = (str: string): number => {
-      const s = str.trim().toLowerCase();
-      if (s.startsWith("lab")) {
-        const m = s.match(/lab\(([\d.]+)\s+([\d.-]+)\s+([\d.-]+)/);
-        if (m) {
-          const L = parseFloat(m[1]);
-          return L > 8 ? Math.pow((L + 16) / 116, 3) : L / 903.3;
-        }
-      }
-      const mRgb = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      if (mRgb) {
-        const r = parseInt(mRgb[1]), g = parseInt(mRgb[2]), b = parseInt(mRgb[3]);
-        const a = [r, g, b].map(v => {
-          v /= 255;
-          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-        });
-        return a[0] * 0.2126 + a[1] * 0.7152 + a[2] * 0.0722;
-      }
-      return 1.0;
-    };
-
-    const getContrast = (c1: string, c2: string): number => {
-      const lum1 = getLuminance(c1);
-      const lum2 = getLuminance(c2);
-      return (Math.max(lum1, lum2) + 0.05) / (Math.min(lum1, lum2) + 0.05);
-    };
-
-    const getBgColor = (el: Element): string => {
-      let cur: Element | null = el;
-      while (cur) {
-        const bg = window.getComputedStyle(cur).backgroundColor;
-        if (bg && bg !== "transparent" && !bg.includes("rgba(0, 0, 0, 0)")) {
-          return bg;
-        }
-        cur = cur.parentElement;
-      }
-      return "lab(100 0 0)";
-    };
-
-    const metaElements = Array.from(document.querySelectorAll(".rmp-card-meta"));
-    const labelElements = Array.from(document.querySelectorAll(".rmp-step-label"));
-    const errorElements = Array.from(document.querySelectorAll(".rmp-card-error"));
-    const pillElements = Array.from(document.querySelectorAll(".pill"));
-
-    const textElements = [...metaElements, ...labelElements, ...errorElements];
-    const textContrastOk = textElements.every(el => {
-      const fg = window.getComputedStyle(el).color;
-      const bg = getBgColor(el);
-      const ratio = getContrast(fg, bg);
-      return ratio >= 4.5;
-    });
-
-    const pillContrastOk = pillElements.every(el => {
-      const fg = window.getComputedStyle(el).color;
-      const bg = getBgColor(el);
-      const ratio = getContrast(fg, bg);
-      return ratio >= 3.0;
-    });
-
-    return { textContrastOk, pillContrastOk };
-  });
+  const lightThemeChecks = await page.evaluate(measureCardContrast, LIGHT_PALETTE);
 
   results.push({
     name: "light-theme-text-contrast",
@@ -881,7 +643,7 @@ async function main(): Promise<void> {
 
   // Reload page to parse with read-only config
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await applyTheme("dark");
+  await applyTheme(page, "dark");
 
   const readonly = await page.evaluate(() => {
     const bar = document.querySelector(".rmp-trigger-bar");
@@ -912,7 +674,7 @@ async function main(): Promise<void> {
   // 6. Responsive check
   await page.setViewport({ width: 380, height: 720 });
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await applyTheme("dark");
+  await applyTheme(page, "dark");
 
   const responsiveOk = await page.evaluate(() => {
     const grid = document.querySelector(".rmp-card-grid");
@@ -1029,7 +791,7 @@ async function main(): Promise<void> {
   customIndexHtml = replayHtml;
   statusMock = populatedStatus;
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await applyTheme("dark");
+  await applyTheme(page, "dark");
 
   // A. Retry click — exactly one POST /api/trigger {mode:"retry", delivery_id}
   //    carrying the replay token.
@@ -1052,12 +814,7 @@ async function main(): Promise<void> {
   // B. Cancel click (confirm accepted) — exactly one POST /api/cancel
   //    {delivery_id} carrying the replay token.
   triggeredRequests.length = 0;
-  await page.evaluate(() => {
-    window.confirm = () => true;
-    const card = Array.from(document.querySelectorAll(".rmp-card")).find(c => c.querySelector(".rmp-card-id")?.textContent?.includes("octo/widget#2"));
-    const btn = card?.querySelector("button.danger") as HTMLElement | null;
-    btn?.click();
-  });
+  await clickCardCancel(page, "octo/widget#2", true);
   await sleep(100);
   const cancelReqs = triggeredRequests.filter(
     (r) => r.url.endsWith("/api/cancel") && r.body?.delivery_id === "run-del-2",
@@ -1072,12 +829,7 @@ async function main(): Promise<void> {
   // C. Cancel click (confirm dismissed) — verbatim confirm gate suppresses the
   //    request entirely; assert zero /api/cancel requests fire.
   triggeredRequests.length = 0;
-  await page.evaluate(() => {
-    window.confirm = () => false;
-    const card = Array.from(document.querySelectorAll(".rmp-card")).find(c => c.querySelector(".rmp-card-id")?.textContent?.includes("octo/widget#2"));
-    const btn = card?.querySelector("button.danger") as HTMLElement | null;
-    btn?.click();
-  });
+  await clickCardCancel(page, "octo/widget#2", false);
   await sleep(100);
   const dismissedCancelReqs = triggeredRequests.filter((r) => r.url.endsWith("/api/cancel"));
   results.push({
