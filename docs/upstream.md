@@ -316,3 +316,19 @@ tenth is `c4d3204` itself, recorded below.
   recorded under Ported above. The merge commit `35d76ddd82` itself carries
   no `python/robomp` / `python/omp-rpc` hunks beyond those renames. Nothing
   further to port. Fixes carter-omp#105.
+- `b886e84355b5c42ea74737265ef8af0389f738ac` (2026-11-27; this watch
+  notice, carter-omp#111) — `fix(robomp): accepted base override in
+  gh_push_branch pre-push gates` with parents back through `35d76ddd82`.
+  Reviewed `35d76ddd82..b886e84355` for `python/robomp` / `python/omp-rpc`:
+  five non-merge commits. Ported: the slot-owned `/tmp` sweep
+  (`4cba41ba55`, `_sweep_slot_tmp` + `asyncio.to_thread(_reap_slot)`),
+  the duplicate-close feature set (`8766055050`, `gh_close_duplicate` +
+  `duplicate_candidates`/`entry_state` + FTS OR/bm25(3.0,1.0) + reopen verdict
+  clearing + prompt/todo/docs updates), the user-caused merit gate
+  (`068535f989`, `system_append.md` gate 6 + kickoff wording), and the
+  `gh_push_branch` `base` parameter (`b886e84355` itself, schema + identity
+  test parametrization). Deliberately not ported: `de21c0ac45`
+  `feat(tools)!: replaced xd:// devices with bash tool commands` —
+  comment-only wording about the upstream bash-tool architecture; carter
+  still uses `xd://` devices, so the wording would be false here. Fixes
+  carter-omp#111.
