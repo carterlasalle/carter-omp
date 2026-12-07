@@ -583,7 +583,6 @@ def question_autoclose_suffix(hours: float) -> str:
         rendered = f"{hours:g}"
     return render(_load("question_autoclose_suffix.md").rstrip(), {"hours": rendered})
 
-
 __all__ = [
     "classify_next_step",
     "directive",

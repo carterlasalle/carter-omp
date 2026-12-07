@@ -351,8 +351,9 @@ class IssueIndexSync:
                 last_at = datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
             except ValueError:
                 last_at = None
-            interval = timedelta(seconds=self._settings.issue_index_prune_seconds)
-            if last_at is not None and datetime.now(UTC) - last_at < interval:
+            if last_at is not None and datetime.now(UTC) - last_at < timedelta(
+                seconds=self._settings.issue_index_prune_seconds
+            ):
                 return 0
         keep: set[int] = set()
         complete = False

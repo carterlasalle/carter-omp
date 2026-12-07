@@ -47,7 +47,7 @@ CACHE_KEY_PATHS: tuple[str, ...] = (
 
 # Files in ``packages/natives/native/`` that ARE pure functions of the
 # cache-key inputs and travel as a unit. ``.node`` is matched by glob since
-# the basename embeds the target triple + variant.
+# the basename embeds the target triple.
 _CACHED_NODE_GLOB = "pi_natives.*.node"
 _CACHED_COMPANION_FILES: tuple[str, ...] = (
     "index.d.ts",

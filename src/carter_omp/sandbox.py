@@ -599,7 +599,6 @@ def _slot_pids(slot_uid: int, proc_root: Path = Path("/proc")) -> tuple[int, ...
     return tuple(pids)
 
 
-# trace:v1 id=impl.sandbox--reap-slot work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _reap_slot(slot_uid: int | None) -> None:
     """Kill a slot UID's leftover processes, then delete its files in `/tmp`.
 

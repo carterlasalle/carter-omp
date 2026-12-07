@@ -57,8 +57,6 @@ class _RecordingPoolFactory(PausedPoolFactory):
         pool = _RecordingPool(self.inflight)
         self.pools.append(pool)
         return pool
-
-
 def _create_app(settings: Settings | None = None) -> FastAPI:
     return create_app(settings, pool_factory=PausedPoolFactory())
 
