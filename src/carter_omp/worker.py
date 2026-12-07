@@ -45,6 +45,7 @@ from carter_omp.git_ops import DirtyState, inspect_dirty_state
 from carter_omp.github_backend import GitHubBackend
 from carter_omp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
 from carter_omp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
+from carter_omp.issue_index import duplicate_candidates
 from carter_omp.natives_cache import NativesCache
 from carter_omp.natives_cache import compute_key as natives_compute_key
 from carter_omp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
@@ -939,7 +940,13 @@ def _build_prompt(
                 workspace=inputs.workspace,
                 directive=directive,
             )
-        return persona.kickoff(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace, thread=thread)
+        return persona.kickoff(
+            repo=inputs.repo,
+            issue=inputs.issue,
+            workspace=inputs.workspace,
+            thread=thread,
+            candidates=duplicate_candidates(inputs.db, inputs.issue),
+        )
     if task_kind == "review_pr":
         assert inputs.issue is not None
         assert pr is not None
