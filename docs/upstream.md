@@ -176,7 +176,36 @@ tenth is `c4d3204` itself, recorded below.
   commit message. Ported to `src/carter_omp/config.py`,
   `src/carter_omp/natives_cache.py`, `tests/test_natives_cache.py`, and
   `tests/test_permissions_e2e.py`.
-### Reviewed, not ported
+- `c516564b3e028a70290ea0cb7d77fe8cde7ede32` (2026-12-02)
+  `fix(robomp): bound recovery of interrupted deliveries`, with the
+  `35d76ddd82..c516564b` extracted-path delta — graceful-shutdown deliveries
+  requeue immediately via `resume_on_start`, abrupt exits consume a per-row
+  crash budget (`crash_count`, `retry_delay_seconds` backoff, then `failed`;
+  legacy `running` rows get one immediate resume), dispatcher no longer
+  cancelled mid-claim, slot `/tmp` swept on reap (`_sweep_slot_tmp`), x64
+  natives triple drops `TARGET_VARIANT`, FTS5 search goes OR with
+  title-weighted bm25, `gh_close_duplicate` closes duplicates
+  (`duplicate_of`/`fixed_in`, reopened-refusal, verdict cleared on reopen),
+  kickoff lists `duplicate_candidates`, `fetch_issue_thread(number)`
+  reads other threads, `gh_push_branch`/`gh_search_commits` share the
+  `base`-override/`_default_branch_rev` plumbing, paused-pool test harness
+  shared between `test_server.py`/`test_status_contract.py`, and the web
+  card verifiers share `chrome-harness.ts`. Ported to
+  `src/carter_omp/db.py` (+ `tests/test_db.py`), `queue.py`
+  (+ `tests/test_queue_shutdown.py`), `sandbox.py` / `natives_cache.py`
+  (+ `tests/test_sandbox.py` / `tests/test_natives_cache.py`),
+  `host_tools.py` / `issue_index.py` / `persona.py` / `github_client.py` /
+  `proxy_client.py` / `tasks.py` / `worker.py` / prompts
+  (+ `tests/test_host_tools.py` / `tests/test_issue_index.py` /
+  `tests/test_persona.py` / `tests/test_tasks.py`), `web/scripts/`, `tests/paused_pool.py`,
+  and `tests/test_server.py` / `tests/test_status_contract.py`. Fixes
+  carter-omp#114. `de21c0ac45` (`feat(tools)!: replaced xd:// devices with
+  bash tool commands`, 2026-11-21) deliberately not ported: its
+  `python/robomp`-scoped hunks are comment-only (`xd://` → tool-command
+  wording in `worker.py` / `tests/test_worker.py`) and carter still uses
+  `xd://` devices. `25a1c0e12e`'s build-script `TARGET_VARIANT` removal has
+  no carter counterpart (no such build script); the Python `target_triple`
+  simplification is ported.
 
 - `6647b0bf145cbc409a4d37d7911e52e1d660ad84` (2026-09-24) `chore: branding` —
   `oh-my-pi` → `omp` rename in `python/robomp` docs and `.env.example`.

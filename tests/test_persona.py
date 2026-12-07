@@ -302,6 +302,31 @@ def test_kickoff_renders_every_comment_inline() -> None:
     assert "@alice" in out and "@bob" in out
     assert "## Comments on this issue" in out
 
+def test_kickoff_lists_duplicate_candidates_with_state() -> None:
+    from carter_omp.github_client import IssueIndexEntry
+
+    original = IssueIndexEntry(
+        repo="octo/widget",
+        number=10,
+        is_pull_request=False,
+        title="Ctrl+C kills subagents",
+        body="",
+        state="closed",
+        state_reason="not_planned",
+        merged_at="",
+        author="bob",
+        labels=(),
+        comments=0,
+        created_at="",
+        updated_at="",
+        html_url="",
+    )
+    out = persona.kickoff(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), candidates=[original])
+    assert "- #10 (issue, closed (not_planned)) Ctrl+C kills subagents" in out
+    # Unknown (index not built) must not read as "no duplicates exist".
+    unknown = persona.kickoff(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), candidates=None)
+    assert "gh_search_issues" in unknown.split("Closest matches", 1)[1].split("---", 1)[0]
+
 
 def test_system_prompts_prune_tracelayer() -> None:
     """The sandbox has no `trace` binary by design; a repo's TraceLayer hooks

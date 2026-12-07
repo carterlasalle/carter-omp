@@ -16,7 +16,6 @@ from fastapi.testclient import TestClient
 
 from carter_omp.config import Settings, reset_settings_cache
 from carter_omp.db import get_database
-from carter_omp.server import create_app
 
 # Runtime/timestamp fields vary every run; normalize them so the live payload
 # can be compared against (or regenerated into) a byte-stable committed fixture.
@@ -35,29 +34,18 @@ _FIXED_TS = "2024-01-01T00:00:00+00:00"
 _UPDATE_ENV = "CARTER_OMP_UPDATE_STATUS_CONTRACT"
 
 
-class _PausedPool:
-    """No-op pool: keeps TestClient lifespan from racing the test's claims."""
-
-    async def start(self) -> None:
-        pass
-
-    async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None:
-        pass
-
-    def wake(self) -> None:
-        pass
-
-    async def cancel_event(self, delivery_id: str) -> bool:
-        return False
-
-    async def inflight_snapshot(self) -> list[str]:
-        return []
-
-
 def _create_app(settings: Settings | None = None):  # type: ignore[no-untyped-def]
+    """Build the app with a worker pool that never dispatches.
+
+    These tests queue events and then claim or inspect them; the real pool's
+    dispatch loop claims a queued event as soon as it sees one, so with it a
+    test's own claim could find nothing, or the event already running.
+    """
+    from tests.paused_pool import PausedPoolFactory
+
     from carter_omp.server import create_app as _create
 
-    return _create(settings, pool_factory=lambda *args, **kwargs: _PausedPool())
+    return _create(settings, pool_factory=PausedPoolFactory())
 
 
 def _normalize_for_fixture(value: Any) -> Any:
@@ -425,7 +413,7 @@ def test_cancel_errors_and_gating(env, monkeypatch: pytest.MonkeyPatch) -> None:
     reset_settings_cache()
     cfg_disabled = Settings.model_validate({})
     cfg_disabled.ensure_paths()
-    app_disabled = create_app(cfg_disabled)
+    app_disabled = _create_app(cfg_disabled)
     with TestClient(app_disabled) as client:
         resp = client.post(
             "/api/cancel",

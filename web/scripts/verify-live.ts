@@ -1,64 +1,24 @@
-import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import {
+  VIEWPORT,
+  applyTheme,
+  clickCardCancel,
+  loadPuppeteer,
+  resolveChrome,
+} from "./chrome-harness";
 
-const VIEWPORT = { width: 1280, height: 720, deviceScaleFactor: 1 } as const;
 const dirname = path.dirname(fileURLToPath(import.meta.url));
-// Optional browser driver: static import would make routine Yarn commands require it.
-const PUPPETEER_MODULE: string = "puppeteer-core";
-
-async function loadPuppeteer() {
-  try {
-    return (await import(PUPPETEER_MODULE)).default;
-  } catch (error) {
-    throw new Error('This verifier requires the optional "puppeteer-core" dependency. Install it to run this script.', { cause: error });
-  }
-}
-
-
-async function resolveChrome(explicit: string | undefined): Promise<string> {
-  const candidates: string[] = [];
-  const fromEnv = explicit ?? process.env.PUPPETEER_EXECUTABLE_PATH ?? process.env.CHROME_PATH;
-  if (fromEnv) candidates.push(fromEnv);
-  for (const name of ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "chrome"]) {
-    for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
-      const candidate = path.join(directory, name);
-      try {
-        await fs.access(candidate, constants.X_OK);
-        candidates.push(candidate);
-        break;
-      } catch {
-        // not on PATH — try the next directory
-      }
-    }
-  }
-  candidates.push(
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/snap/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  );
-  for (const candidate of candidates) {
-    try {
-      const stat = await fs.stat(candidate);
-      if (stat.isFile()) return candidate;
-    } catch {
-      // not present — try the next candidate
-    }
-  }
-  throw new Error("No Chrome found.");
-}
 
 async function main(): Promise<void> {
   const puppeteer = await loadPuppeteer();
   const outDir = path.resolve(dirname, "../verify-out/carter_omp-lifecycle-cards");
   await fs.mkdir(outDir, { recursive: true });
 
-  const chrome = await resolveChrome(undefined);
+  const chromeFlag = process.argv.indexOf("--chrome", 2);
+  const chrome = await resolveChrome(chromeFlag < 0 ? undefined : process.argv[chromeFlag + 1]);
   const browser = await puppeteer.launch({
     headless: true,
     executablePath: chrome,
@@ -74,12 +34,7 @@ async function main(): Promise<void> {
 
   // Load page, set dark theme, reload
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await page.evaluate(() => {
-    localStorage.setItem("omp-carter_omp-theme", "dark");
-    document.documentElement.dataset.theme = "dark";
-    document.documentElement.style.colorScheme = "dark";
-  });
-  await page.reload({ waitUntil: "networkidle0" });
+  await applyTheme(page, "dark");
 
   // 5c. Assertions on the seeded cards
   const cards = await page.evaluate(() => {
@@ -164,12 +119,7 @@ async function main(): Promise<void> {
     (resp) => new URL(resp.url()).pathname === "/api/cancel" && resp.request().method() === "POST",
     { timeout: 5000 },
   );
-  await page.evaluate(() => {
-    window.confirm = () => true;
-    const card = Array.from(document.querySelectorAll(".rmp-card")).find(c => c.querySelector(".rmp-card-id")?.textContent?.includes("octo/widget#2"));
-    const btn = card?.querySelector("button.danger") as HTMLElement | null;
-    btn?.click();
-  });
+  await clickCardCancel(page, "octo/widget#2", true);
   const cancelResponse = await cancelResponsePromise;
   const cancelStatus = cancelResponse.status();
   const cancelBody = await cancelResponse.json() as { delivery: string; fired: boolean; previous_state: string };

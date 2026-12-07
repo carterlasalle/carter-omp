@@ -46,6 +46,9 @@ class IssueInfo:
     labels: tuple[str, ...]
     is_pull_request: bool
     html_url: str = ""
+    # GitHub's `state_reason`: `completed` / `not_planned` / `duplicate` when
+    # closed, `reopened` once anyone reopened it, "" otherwise.
+    state_reason: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -1023,7 +1026,7 @@ class GitHubClient:
         )
 
     async def close_issue(self, repo: str, number: int, *, reason: str = "completed") -> None:
-        """Close an issue with `state_reason` (`completed`/`not_planned`/`reopened`)."""
+        """Close an issue with `state_reason` (`completed`/`not_planned`/`duplicate`)."""
         await self.request(
             "PATCH",
             f"/repos/{repo}/issues/{number}",
@@ -1103,6 +1106,7 @@ def _issue_from_payload(repo: str, data: Mapping[str, Any]) -> IssueInfo:
         labels=labels,
         is_pull_request="pull_request" in data,
         html_url=str(data.get("html_url") or ""),
+        state_reason=str(data.get("state_reason") or ""),
     )
 
 
