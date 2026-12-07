@@ -47,7 +47,7 @@ GitHub is untrusted input. The signed webhook's `sender.id` and `repository.id` 
 | Publishing | Commit, push a `carter-omp/*` branch, open a PR, request reviewers |
 | Conversation | Respond to comments and reviews, review incoming PRs (read-only caps) |
 | Search | Issue/commit search, reviewer requests, thread context with provenance |
-| Sessions | Persistent per-issue transcripts (`--continue` resume), crash recovery, durable SQLite queue, per-issue serialization |
+| Sessions | Persistent per-issue transcripts (`--continue` resume), crash recovery (graceful resume, bounded crash retries), durable SQLite queue, per-issue serialization |
 | Operations | Dashboard with trigger/actor/decision/capability columns, audited host-tool actions, cancellation, model/thinking overrides |
 | Spend + telemetry | Per-run model/duration/cost/tokens recorded by the worker, aggregated per day/week/all-time in the console's **System** view; every bot-authored GitHub text (comments, PR bodies, review bodies) carries the model/duration/cost footer |
 | Self-report | Friction the bot hits in the harness itself (a tool rejecting a valid call, a misleading error, a gate that blocked work) is filed with `report_pain_point` as a deduped, labelled issue on `CARTER_OMP_SELF_REPORT_REPO` — the destination and provenance are host-side, so the model never picks the repo |
@@ -102,7 +102,7 @@ uv run carter-omp --help
 3. Resolve Carter's immutable user ID (`gh api users/carterlasalle --jq '{id, login, type}'`) and fill `CARTER_OMP_AUTHORIZED_USER_IDS`.
 4. Fill repo IDs (`CARTER_OMP_REPO_IDS`).
 5. Pick models: `carter-omp init-models` (interactive picker for provider, primary, and a cross-provider fallback chain) then put its `CARTER_OMP_MODEL` / `CARTER_OMP_FALLBACK_MODEL` values in `.env`. API keys stay where OMP keeps them.
-6. Start: `scripts/deploy.sh` — pulls, **waits for in-flight runs**, rebuilds, recreates, and runs `doctor`. A bare `docker compose up -d --build` cuts off whatever the bot is executing mid-run; the queue recovers it on the next boot (the agent resumes with `--continue`), but the run appears to stall on GitHub and the work in flight is lost. `scripts/deploy.sh --check` reports in-flight work without changing anything; `--force` deploys anyway.
+6. Start: `scripts/deploy.sh` — pulls, **waits for in-flight runs**, rebuilds, recreates, and runs `doctor`. A bare `docker compose up -d --build` cuts off whatever the bot is executing mid-run; deliveries interrupted by graceful shutdown resume on the next boot, while abrupt exits back off using `CARTER_OMP_EVENT_RETRY_DELAYS_SECONDS` with a `CARTER_OMP_EVENT_MAX_RETRIES` crash budget before being marked failed (the agent resumes with `--continue`), but the run appears to stall on GitHub and the work in flight is lost. `scripts/deploy.sh --check` reports in-flight work without changing anything; `--force` deploys anyway.
 7. Validate: `docker compose exec carter-omp carter-omp doctor`
 8. Add the `carter-omp` label to selected repos.
 9. Test with a sandbox issue: open → nothing happens → add label → triage/fix/PR.

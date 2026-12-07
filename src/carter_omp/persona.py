@@ -16,8 +16,8 @@ from importlib import resources
 from typing import TYPE_CHECKING, Any
 
 from carter_omp.git_ops import DirtyState
-from carter_omp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
-from carter_omp.sandbox import Workspace
+from carter_omp.github_client import CommentInfo, IssueIndexEntry, IssueInfo, PullRequestInfo, RepoInfo
+from carter_omp.issue_index import entry_state
 
 if TYPE_CHECKING:
     from carter_omp.worker import ReleaseTaskContext
@@ -296,7 +296,25 @@ def followup_release(*, repo: RepoInfo, release: ReleaseTaskContext, workspace: 
 
 
 # trace:v1 id=impl.persona-kickoff work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
-def kickoff(*, repo: RepoInfo, issue: IssueInfo, workspace: Workspace, thread: tuple = ()) -> str:
+def _render_candidates(candidates: list[IssueIndexEntry] | None) -> str:
+    """Render `issue_index.duplicate_candidates` output as a markdown list for the kickoff."""
+    if candidates is None:
+        return "(local issue index not built yet; rely on `gh_search_issues`)"
+    if not candidates:
+        return "(no similar issues or PRs in the local index)"
+    return "\n".join(
+        f"- #{c.number} ({'PR' if c.is_pull_request else 'issue'}, {entry_state(c)}) {c.title}" for c in candidates
+    )
+
+
+def kickoff(
+    *,
+    repo: RepoInfo,
+    issue: IssueInfo,
+    workspace: Workspace,
+    thread: tuple = (),
+    candidates: list[IssueIndexEntry] | None = None,
+) -> str:
     """Kickoff for a fresh (label-triggered) triage.
 
     Carries every existing comment inline: the reporter's follow-ups are
@@ -304,7 +322,13 @@ def kickoff(*, repo: RepoInfo, issue: IssueInfo, workspace: Workspace, thread: t
     """
     return render(
         _load("kickoff_issue.md"),
-        {"repo": repo, "issue": issue, "workspace": workspace, "thread": _render_thread(thread)},
+        {
+            "repo": repo,
+            "issue": issue,
+            "workspace": workspace,
+            "thread": _render_thread(thread),
+            "candidates": _render_candidates(candidates),
+        },
     )
 
 
@@ -527,6 +551,11 @@ def unable_to_reproduce_comment(*, diagnosis: str, info_needed: str) -> str:
     )
 
 
+def duplicate_close_comment(*, header: str, body: str) -> str:
+    """Comment `gh_close_duplicate` posts: `header` (`Duplicate of #N` / `Fixed in <sha>`) leads so GitHub links it."""
+    return render(_load("duplicate_close_comment.md").rstrip(), {"header": header, "body": body})
+
+
 def finalized_issue_comment() -> str:
     return _load("finalized_issue_comment.md").strip()
 
@@ -551,10 +580,10 @@ def question_autoclose_suffix(hours: float) -> str:
         rendered = f"{hours:g}"
     return render(_load("question_autoclose_suffix.md").rstrip(), {"hours": rendered})
 
-
 __all__ = [
     "classify_next_step",
     "directive",
+    "duplicate_close_comment",
     "finalized_issue_comment",
     "finalized_pr_comment",
     "followup_comment",

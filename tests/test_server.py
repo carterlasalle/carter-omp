@@ -19,9 +19,11 @@ from carter_omp.github_backend import GitHubBackend
 from carter_omp.github_client import CommentInfo, GitHubClient, IssueIndexEntry
 from carter_omp.manual_triage import InvalidIssueRef, ManualTriageTimeout, await_terminal_state, parse_issue_ref
 from carter_omp.proxy_client import ProxyGitTransport
+from carter_omp.queue import WorkerPool
 from carter_omp.sandbox import LocalGitTransport, SandboxManager
 from carter_omp.server import create_app
 from tests.fakes import FakeGitHub
+from tests.paused_pool import PausedPool, PausedPoolFactory
 
 
 def _event_state(path: Path, delivery: str) -> str:
@@ -31,50 +33,11 @@ def _event_state(path: Path, delivery: str) -> str:
     return row.state
 
 
-class _PausedPool:
-    def __init__(self) -> None:
-        self.started = False
-        self.stopped = False
-        self.cancelled: list[str] = []
-
-    async def start(self) -> None:
-        self.started = True
-
-    async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None:
-        self.stopped = True
-
-    def wake(self) -> None:
-        pass
-
-    async def cancel_event(self, delivery_id: str) -> bool:
-        return False
-
-    async def inflight_snapshot(self) -> list[str]:
-        return []
-
-
-class _PausedPoolFactory:
-    def __init__(self) -> None:
-        self.pools: list[_PausedPool] = []
-
-    def __call__(
-        self,
-        settings: Settings,
-        db: Database,
-        github: GitHubBackend,
-        sandbox: SandboxManager,
-        git_transport: ProxyGitTransport,
-    ) -> _PausedPool:
-        pool = _PausedPool()
-        self.pools.append(pool)
-        return pool
-
-
-class _RecordingPool(_PausedPool):
+class _RecordingPool(PausedPool):
     """Paused pool that records which deliveries the handler asked to cancel."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, inflight: list[str] | None = None) -> None:
+        super().__init__(inflight)
         self.cancelled: list[str] = []
 
     async def cancel_event(self, delivery_id: str) -> bool:
@@ -82,7 +45,7 @@ class _RecordingPool(_PausedPool):
         return True
 
 
-class _RecordingPoolFactory(_PausedPoolFactory):
+class _RecordingPoolFactory(PausedPoolFactory):
     def __call__(
         self,
         settings: Settings,
@@ -91,17 +54,15 @@ class _RecordingPoolFactory(_PausedPoolFactory):
         sandbox: SandboxManager,
         git_transport: ProxyGitTransport,
     ) -> _RecordingPool:
-        pool = _RecordingPool()
+        pool = _RecordingPool(self.inflight)
         self.pools.append(pool)
         return pool
-
-
 def _create_app(settings: Settings | None = None) -> FastAPI:
-    return create_app(settings, pool_factory=_PausedPoolFactory())
+    return create_app(settings, pool_factory=PausedPoolFactory())
 
 
 def test_create_app_runs_injected_pool_lifecycle(settings: Settings) -> None:
-    factory = _PausedPoolFactory()
+    factory = PausedPoolFactory()
     app = create_app(settings, pool_factory=factory)
 
     with TestClient(app):
@@ -112,6 +73,27 @@ def test_create_app_runs_injected_pool_lifecycle(settings: Settings) -> None:
 
     close_database()
     assert pool.stopped is True
+
+
+def test_create_app_runs_the_default_worker_pool(settings: Settings) -> None:
+    # Every other app test injects a paused pool; this one keeps create_app's
+    # default factory, so the real WorkerPool starts and stops in the app's
+    # lifespan. No event is seeded, so the pool's dispatch loop has nothing to
+    # claim and cannot race the test.
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        pool = app.state.bag["pool"]
+        assert isinstance(pool, WorkerPool)
+        dispatch = [task for task in pool._workers if task.get_name() == "carter_omp-dispatch"]  # noqa: SLF001
+        assert len(dispatch) == 1, "the lifespan did not start the pool"
+        assert not dispatch[0].done()
+        assert client.get("/api/status").json()["inflight"] == []
+
+    close_database()
+    assert pool._stop.is_set(), "the lifespan did not stop the pool"  # noqa: SLF001
+    assert pool._workers == []  # noqa: SLF001
+    assert dispatch[0].done()
 
 
 def _seed_db(settings: Settings) -> None:
@@ -197,7 +179,7 @@ def test_index_substitutes_replay_token(env, monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_api_status_reports_runtime_counts_and_inflight(settings: Settings) -> None:
-    app = _create_app(settings)
+    app = create_app(settings, pool_factory=PausedPoolFactory(inflight=[issue_key("octo/widget", 7)]))
     with TestClient(app) as client:
         _seed_db(settings)
         resp = client.get("/api/status")
@@ -224,9 +206,8 @@ def test_api_status_reports_runtime_counts_and_inflight(settings: Settings) -> N
     assert running, "expected at least one running event after claim"
     assert all(r["started_at"] for r in running)
 
-    # No worker pool was started in TestClient lifespan? It actually is — verify
-    # the inflight snapshot returns a list even when empty.
-    assert isinstance(body["inflight"], list)
+    # The status payload carries the pool's in-flight snapshot.
+    assert body["inflight"] == [issue_key("octo/widget", 7)]
 
     issues = {i["key"]: i for i in body["issues"]}
     fix_key = issue_key("octo/widget", 3)

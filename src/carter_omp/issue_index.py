@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,7 @@ from carter_omp.db import Database
 from carter_omp.github_client import (
     GitHubError,
     IssueIndexEntry,
+    IssueInfo,
     index_entry_from_issue_object,
     index_entry_from_pr_object,
 )
@@ -41,6 +43,12 @@ _PAGE_SIZE = 100
 _MAX_PAGES_PER_TICK = 30
 # Deletions are invisible to `?since=` syncs, so a full enumeration sweeps for
 # them on this cadence. Hourly is far more often than issues are deleted.
+# Duplicate-candidate query: distinct words of the title plus the start of the
+# body. On oh-my-pi's backlog, 32 terms put the known original in the top 8 for
+# 53 of 60 duplicates; longer queries only added noise.
+_CANDIDATE_TERM_RE = re.compile(r"\w{3,}")
+_CANDIDATE_BODY_CHARS = 2000
+_CANDIDATE_MAX_TERMS = 32
 
 
 @dataclass(slots=True, frozen=True)
@@ -110,6 +118,30 @@ def parse_search_query(query: str) -> ParsedSearchQuery:
         numbers=tuple(numbers),
     )
 
+
+def entry_state(entry: IssueIndexEntry) -> str:
+    """Display state of an index row: `merged`, `closed (duplicate)`, `open`, …"""
+    if entry.is_pull_request and entry.merged_at:
+        return "merged"
+    if entry.state_reason:
+        return f"{entry.state} ({entry.state_reason})"
+    return entry.state
+
+
+def duplicate_candidates(db: Database, issue: IssueInfo, *, limit: int = 8) -> list[IssueIndexEntry] | None:
+    """Indexed issues/PRs whose text best matches `issue`, best first, excluding `issue` itself.
+
+    Returns `None` before the repo's first index backfill, when an empty list
+    would falsely claim there are no matches.
+    """
+    if db.issue_index_watermark(issue.repo) is None:
+        return None
+    text = f"{issue.title}\n{issue.body[:_CANDIDATE_BODY_CHARS]}".lower()
+    terms = tuple(dict.fromkeys(_CANDIDATE_TERM_RE.findall(text)))[:_CANDIDATE_MAX_TERMS]
+    if not terms:
+        return []
+    entries = db.search_issue_index(issue.repo, keywords=terms, limit=limit + 1)
+    return [e for e in entries if e.number != issue.number][:limit]
 
 # trace:v1 id=impl.issue-index-webhook-ingest work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
 def ingest_webhook_payload(db: Database, repo: str, event_type: str, payload: Mapping[str, object]) -> bool:
@@ -316,8 +348,9 @@ class IssueIndexSync:
                 last_at = datetime.strptime(last, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
             except ValueError:
                 last_at = None
-            interval = timedelta(seconds=self._settings.issue_index_prune_seconds)
-            if last_at is not None and datetime.now(UTC) - last_at < interval:
+            if last_at is not None and datetime.now(UTC) - last_at < timedelta(
+                seconds=self._settings.issue_index_prune_seconds
+            ):
                 return 0
         keep: set[int] = set()
         complete = False
@@ -343,6 +376,8 @@ class IssueIndexSync:
 __all__ = [
     "IssueIndexSync",
     "ParsedSearchQuery",
+    "duplicate_candidates",
+    "entry_state",
     "ingest_webhook_payload",
     "parse_search_query",
 ]
