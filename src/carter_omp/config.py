@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     git_coauthor: str = Field("Carter Lasalle <carterlasalle@gmail.com>", alias="CARTER_OMP_GIT_COAUTHOR")
     repo_allowlist_raw: str = Field("", alias="CARTER_OMP_REPO_ALLOWLIST")
     pr_review_enabled: bool = Field(True, alias="CARTER_OMP_PR_REVIEW_ENABLED")
+    # Bot logins (e.g. Forgejo `renovate-bot` — a plain user account with no
+    # `[bot]` suffix or `type: Bot`) whose PRs must never enter the review
+    # queue. Comma-separated; `@` prefix optional.
+    pr_review_skip_bots_raw: str = Field("", alias="CARTER_OMP_PR_REVIEW_SKIP_BOTS")
 
     # Release sentinel (default off; explicit elevated trigger only).
     release_sentinel_enabled: bool = Field(False, alias="CARTER_OMP_RELEASE_SENTINEL_ENABLED")
@@ -276,6 +280,9 @@ class Settings(BaseSettings):
     task_stall_seconds: float = Field(900.0, alias="CARTER_OMP_TASK_STALL_SECONDS")
     task_timeout_hard_grace_seconds: float = Field(60.0, alias="CARTER_OMP_TASK_TIMEOUT_HARD_GRACE_SECONDS")
     request_timeout_seconds: float = Field(120.0, alias="CARTER_OMP_REQUEST_TIMEOUT_SECONDS")
+    # Cap on streamed agent events per RPC session. Big PRs can stream
+    # 100k+ events; raise it when reviews of very large PRs abort.
+    max_event_history: int = Field(50_000, alias="CARTER_OMP_MAX_EVENT_HISTORY", ge=1000)
 
     # Automatic retry of transiently-failed events. When an event handler
     # raises (and it isn't an operator cancel or a shutdown interrupt), the
@@ -598,9 +605,25 @@ class Settings(BaseSettings):
             return ",".join(str(item) for item in v)
         return str(v)
 
+    @field_validator("pr_review_skip_bots_raw", mode="before")
+    @classmethod
+    def _coerce_pr_review_skip_bots(cls, v: object) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, str):
+            return v
+        if isinstance(v, (list, tuple)):
+            return ",".join(str(item) for item in v)
+        return str(v)
+
     @property
     def reviewer_bots(self) -> frozenset[str]:
         items = [piece.strip().lstrip("@").lower() for piece in self.reviewer_bots_raw.split(",")]
+        return frozenset(item for item in items if item)
+
+    @property
+    def pr_review_skip_bots(self) -> frozenset[str]:
+        items = [piece.strip().lstrip("@").lower() for piece in self.pr_review_skip_bots_raw.split(",")]
         return frozenset(item for item in items if item)
 
     # trace:v1 id=impl.config-maintainer-logins work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P

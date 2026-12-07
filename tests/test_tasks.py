@@ -268,6 +268,110 @@ async def test_triage_issue_reopen_tears_down_finalized_workspace(db, settings, 
     assert row.state == "reproducing"
 
 
+async def test_triage_issue_reopen_drops_prior_verdict(db, settings, monkeypatch, tmp_path):
+    """A maintainer reopening a bot-closed duplicate must get a fresh triage, not
+    the old `duplicate` workflow (which would close it again)."""
+
+    async def _resolve(_github, _payload):
+        repo = RepoInfo(
+            full_name="octo/widget", default_branch="main", clone_url="https://x/octo/widget.git", private=False
+        )
+        issue = IssueInfo(
+            repo="octo/widget",
+            number=1,
+            title="crash",
+            body="b",
+            state="open",
+            author="alice",
+            labels=("duplicate",),
+            is_pull_request=False,
+        )
+        return repo, issue
+
+    monkeypatch.setattr(tasks, "_resolve_repo_and_issue", _resolve)
+    db.upsert_issue(key="octo/widget#1", repo="octo/widget", number=1, state="closed")
+    db.set_issue_classification("octo/widget#1", "duplicate")
+    removed: list[tuple[int, str]] = []
+
+    class _Gh(FakeGitHub):
+        async def list_comments(self, repo: str, number: int):
+            return []
+
+        async def remove_issue_label(self, repo: str, number: int, label: str) -> None:
+            removed.append((number, label))
+
+    github = _Gh()
+    sandbox = FakeSandbox(
+        natives_cache=None,
+        ensure_workspace=lambda **_k: _workspace(tmp_path),
+        remove_workspace=lambda **_k: None,
+    )
+
+    async def _noop_run_task(**_kwargs):
+        return None
+
+    monkeypatch.setattr(tasks, "run_task", _noop_run_task)
+
+    await tasks.triage_issue(
+        settings=settings,
+        db=db,
+        github=github,
+        sandbox=sandbox,
+        git_transport=LocalGitTransport(token=None),
+        payload={},
+        delivery_id="d1",
+    )
+
+    row = db.get_issue("octo/widget#1")
+    assert row is not None
+    assert row.classification is None
+    assert removed == [(1, "duplicate")]
+
+
+async def test_comment_on_closed_duplicate_gets_no_reopen_reply(db, settings, monkeypatch) -> None:
+    """The close comment asks reporters to reply with what differs; the canned
+    "reopen" answer would contradict it, since reporters cannot reopen."""
+
+    async def _resolve(_github, _payload):
+        repo = RepoInfo(
+            full_name="octo/widget", default_branch="main", clone_url="https://x/octo/widget.git", private=False
+        )
+        issue = IssueInfo(
+            repo="octo/widget",
+            number=1,
+            title="crash",
+            body="b",
+            state="open",
+            author="alice",
+            labels=("duplicate",),
+            is_pull_request=False,
+        )
+        return repo, issue
+
+    monkeypatch.setattr(tasks, "_resolve_repo_and_issue", _resolve)
+    db.upsert_issue(key="octo/widget#1", repo="octo/widget", number=1, state="closed")
+    db.set_issue_classification("octo/widget#1", "duplicate")
+    posted: list[str] = []
+
+    class _Gh(FakeGitHub):
+        async def post_comment(self, _repo: str, _number: int, body: str):
+            posted.append(body)
+            raise AssertionError("must not post on closed duplicates")
+
+    payload = {"comment": {"id": 5, "body": "not the same: mine happens on Windows", "user": {"login": "alice"}}}
+    await tasks.handle_comment(
+        settings=settings,
+        db=db,
+        github=_Gh(),
+        sandbox=FakeSandbox(),
+        git_transport=LocalGitTransport(token=None),
+        payload=payload,
+        delivery_id="d2",
+    )
+
+    assert posted == []
+
+
 async def test_fetch_thread_drops_triggering_comment_and_optional_body() -> None:
     """Mention runs must not see their own trigger comment twice, and the
     triage kickoff must not duplicate the body it already prints."""

@@ -37,13 +37,91 @@ already-ported `6e6b130d` ledger fix, the ported/test-only/omitted hunks
 recorded below, and one `python/robomp`-scoped commit new since `6e6b130d`
 — `aa0b2787` (2026-10-26) `fix(robomp): scoped pre-publish gates to
 `gh_open_pr` `base` override` (#16967) — which is out of scope for this
-watch window and is tracked for the next notice. Also reviewed through
-upstream `main` at `b9f92ef4f` (2026-11-05): the only `python/robomp` /
+watch window and is tracked for the next notice. Reviewed through upstream
+`main` at `b9f92ef4f` (2026-11-05): the only `python/robomp` /
 `python/omp-rpc` delta since `6da15295c9` is the ported #18170 PR-head
-branch fallback recorded below (this watch notice, carter-omp#103). Ports
-target the paths this repo extracted (`python/robomp/src` →
-`src/carter_omp`, `python/robomp/tests` → `tests`, `python/robomp/web` →
-`web`, `python/omp-rpc` → `vendor/omp-rpc`)
+branch fallback recorded below (this watch notice, carter-omp#103). Reviewed
+through upstream `main` at `5499cf37` (2026-12-07): sixteen `python/robomp`
+commits since `b9f92ef4f`, dispositioned below. Ports target the paths this
+repo extracted (`python/robomp/src` → `src/carter_omp`,
+`python/robomp/tests` → `tests`, `python/robomp/web` → `web`,
+`python/omp-rpc` → `vendor/omp-rpc`)
+
+Since `b9f92ef4f` (this watch notice, carter-omp#103):
+
+- `01e750fea6` (2026-12-06) merge of #17871 `feat(robomp): skip PR review for
+  configured bot authors` — `pr_review_skip_bots` (`ROBOMP_PR_REVIEW_SKIP_BOTS`,
+  `@`-tolerant lowercase set): PRs from listed logins (e.g. Forgejo
+  `renovate-bot`) skip the review queue. Ported to `src/carter_omp/config.py`
+  (`CARTER_OMP_PR_REVIEW_SKIP_BOTS`), `src/carter_omp/github_events.py`
+  (`_pr_review_pr`/`route` `skip_bots`), `src/carter_omp/server.py`,
+  `.env.example`, `tests/test_config.py`, `tests/test_github_events.py`.
+- `220c34bc89` (2026-12-06) merge of #18169 `fix(robomp): make agent event
+  history limit configurable` — `max_event_history` (`ROBOMP_MAX_EVENT_HISTORY`,
+  `>=1000`): caps streamed agent events per RPC session (big PRs stream 100k+).
+  Ported to `src/carter_omp/config.py` (`CARTER_OMP_MAX_EVENT_HISTORY`),
+  `src/carter_omp/worker.py`, `.env.example`, `tests/test_config.py`.
+- `ade4d525ea` (2026-12-06) `fix(robomp): audited pre-execute host-tool
+  rejections and required classify_pr before review` — (a) audit tool calls
+  rejected before `execute()` via `tool_execution_start` arg capture, (b) gate
+  `submit_pr_review` on a prior successful `classify_pr`. Neither ported: (a)
+  needs the `entered_tool_calls` wrapper whose audit path has no carter
+  counterpart yet; (b) is a tool-shape change with a maintainer-owned prompt
+  contract. Recorded for the next notice.
+- `c516564b3e` (2026-12-02) `fix(robomp): bound recovery of interrupted
+  deliveries` — `crash_count`/`resume_on_start` columns; deliberate
+  interruptions resume immediately (`mark_event_for_resume`), abrupt exits
+  consume a per-delivery crash budget with backoff, then fail. Ported to
+  `src/carter_omp/db.py`, `src/carter_omp/queue.py` (dispatcher no longer
+  cancels itself; claim race releases the row; `_reap_slot` off the loop
+  thread), `tests/test_db.py`, `tests/test_queue_shutdown.py`.
+- `896baa81f8` (2026-12-01) merge of #21186 `test(robomp): ran
+  status-contract tests on a pool that never dispatches` — test-only
+  (`paused_pool.py`, `/api/status` in-flight through a never-dispatching
+  pool). Carter's `test_status_contract.py` predates the helper; no new
+  behavior. Reviewed, no new diff.
+- `25a1c0e12e` (2026-11-30) `refactor(natives)!: shipped one x86-64-v2 addon
+  per x64 platform` — drops `TARGET_VARIANT` (`linux-x64-v2` replaces
+  `linux-x64-<variant>`). Carter keeps the `pi-natives` `TARGET_VARIANT`
+  triple (`src/carter_omp/natives_cache.py:90`); upstream-only. Reviewed, no
+  new diff.
+- `b1a3ae0b07` (2026-11-29) + `6e91ece93` (2026-11-29) shared chrome harness
+  and card contrast probe + regression fix — web `verify-live.ts` /
+  `verify-cards.ts` test harness only (`chrome-harness.ts`). Carter's
+  `web/scripts` already diverged (Yarn/Node port); no behavior. Reviewed, no
+  new diff.
+- `b886e84355` (2026-11-27) `fix(robomp): accepted base override in
+  gh_push_branch pre-push gates` — `gh_push_branch(base=)` so the push gate
+  diffs against the PR base. Prompt/tool-shape change (maintainer-owned);
+  not ported. Recorded for the next notice.
+- `068535f989` (2026-11-27) `fix(robomp): kept user-caused issues out of bug
+  classification` — prompt-only (`kickoff_issue.md`, `system_append.md`
+  merit gate 6). Maintainer-owned; not ported.
+- `8766055050` (2026-11-27) `feat(robomp): closed duplicate issues via
+  gh_close_duplicate` — `gh_close_duplicate` tool + `fetch_issue_thread`
+  `number` param + duplicate-candidate kickoff + reopen-clears-verdict +
+  closed-duplicate silence, with prompt rewrites. Ported the prompt-independent
+  code: `entry_state` / `duplicate_candidates`
+  (`src/carter_omp/issue_index.py`), FTS OR-semantics + title-weighted bm25
+  (`src/carter_omp/db.py`), `state_reason` on `IssueInfo`
+  (`src/carter_omp/github_client.py`, `src/carter_omp/proxy_client.py`),
+  shared `_default_branch_rev` (`src/carter_omp/host_tools.py`),
+  reopen-clears-classification + closed-duplicate silence
+  (`src/carter_omp/tasks.py`, `src/carter_omp/db.py`),
+  `tests/test_issue_index.py`, `tests/test_tasks.py`. Tool + prompt rewrites
+  (`gh_close_duplicate`, `fetch_issue_thread(number=)`,
+  kickoff/system-append/todo-phases wording) are maintainer-owned; not ported.
+- `4cba41ba55` (2026-11-27) `fix(robomp): swept slot-owned /tmp files when
+  reaping a slot` — `_reap_slot` also deletes the slot UID's `/tmp` entries
+  (fd-walk, no symlink following). Ported to `src/carter_omp/sandbox.py`
+  (`_sweep_slot_tmp`), `tests/test_sandbox.py`.
+- `de21c0ac45` (2026-11-21) `feat(tools)!: replaced xd:// devices with bash
+  tool commands` — comment/wording fallout of the tool-device rename. Carter
+  pins OMP 18.2.11 and keeps `xd://` wording; no behavior. Reviewed, no new
+  diff.
+- `35d76ddd82` (2026-11-18) `refactor(crates): renamed crates to omp-*` —
+  `pi-natives` → `omp-natives` + walker/watch fold into `omp-xfs`. Carter
+  keeps `pi-natives` naming; no counterpart. Reviewed, no new diff.
 
 Watch notice for `c4d3204`
 (carter-omp#79): nine of its ten listed commits are ancestors of the

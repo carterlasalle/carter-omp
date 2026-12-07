@@ -35,7 +35,7 @@ from carter_omp.git_ops import (
 )
 from carter_omp.github_backend import GitHubBackend
 from carter_omp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
-from carter_omp.issue_index import parse_search_query
+from carter_omp.issue_index import entry_state, parse_search_query
 from carter_omp.manual_triage import ManualTriageConflict, enqueue_manual_triage
 from carter_omp.sandbox import (
     GitTransport,
@@ -2803,15 +2803,10 @@ def _build_search_issues(bindings: ToolBindings) -> HostTool[Any, Any]:
                 limit=limit + 1,  # headroom for the self-filter below
             )
             entries = [e for e in entries if e.is_pull_request or e.number != _require_issue(bindings).number][:limit]
-            rows = []
-            for e in entries:
-                if e.is_pull_request and e.merged_at:
-                    state = "merged"
-                elif e.state_reason:
-                    state = f"{e.state} ({e.state_reason})"
-                else:
-                    state = e.state
-                rows.append((e.is_pull_request, e.number, state, e.title, e.author, e.labels, e.updated_at))
+            rows = [
+                (e.is_pull_request, e.number, entry_state(e), e.title, e.author, e.labels, e.updated_at)
+                for e in entries
+            ]
             source = "local"
         else:
             # Index not backfilled yet — fall through to the GitHub search API.
@@ -2869,6 +2864,13 @@ def _build_search_issues(bindings: ToolBindings) -> HostTool[Any, Any]:
 _COMMIT_SEARCH_TIMEOUT_SECONDS = 120.0
 
 
+def _default_branch_rev(bindings: ToolBindings) -> str:
+    """`origin/<default>` when the worktree has it, else `HEAD` (branched from the default)."""
+    rev = f"origin/{bindings.repo.default_branch}"
+    probe = _run_repo_command(bindings, ["git", "rev-parse", "--verify", "--quiet", rev], timeout=30.0)
+    return rev if probe.returncode == 0 else "HEAD"
+
+
 def _build_search_commits(bindings: ToolBindings) -> HostTool[Any, Any]:
     """Local `git log` search over the default branch's history.
 
@@ -2895,10 +2897,7 @@ def _build_search_commits(bindings: ToolBindings) -> HostTool[Any, Any]:
         limit = max(1, min(int(limit_raw), 30)) if isinstance(limit_raw, int) else 10
         paths = [p for p in (args.get("paths") or ()) if isinstance(p, str) and p.strip()]
 
-        rev = f"origin/{bindings.repo.default_branch}"
-        probe = _run_repo_command(bindings, ["git", "rev-parse", "--verify", "--quiet", rev], timeout=30.0)
-        if probe.returncode != 0:
-            rev = "HEAD"
+        rev = _default_branch_rev(bindings)
         cmd = ["git", "log", rev, "-n", str(limit), "--date=short", "--pretty=format:%h %ad %an — %s"]
         if mode == "message":
             cmd += [f"--grep={query}", "--regexp-ignore-case"]
