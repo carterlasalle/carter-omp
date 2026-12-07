@@ -1498,7 +1498,8 @@ class Database:
                 (pr_number, _utcnow(), key),
             )
 
-    def set_issue_classification(self, key: str, classification: str) -> None:
+    def set_issue_classification(self, key: str, classification: str | None) -> None:
+        """Record the triage primary type; `None` clears it so the next triage starts fresh."""
         with self._lock:
             self._conn.execute(
                 "UPDATE issues SET classification=?, updated_at=? WHERE key=?",
@@ -2512,8 +2513,10 @@ class Database:
         numbers: Iterable[int] = (),
         limit: int = 10,
     ) -> list[IssueIndexEntry]:
-        """Query the local index. Keywords go through FTS5 (bm25-ranked, AND
-        semantics); the remaining filters are exact. With no keywords, results
+        """Query the local index. Keywords go through FTS5 with OR semantics,
+        bm25-ranked with title hits weighted 3x, so rows matching more and
+        rarer terms come first and one absent synonym never empties the
+        result; the remaining filters are exact. With no keywords, results
         order by `updated_at` descending. Bare numeric tokens (`494`) bypass
         FTS — the FTS index only covers title/body — and match `number`
         exactly, OR-ed with any text match so `is:pr 494` still finds PR #494
@@ -2544,7 +2547,7 @@ class Database:
                 # Exact number hits come first (most relevant), then FTS text
                 # hits not already included. Two simple queries beat one clever
                 # JOIN: the FTS `MATCH` clause cannot OR against `i.number`.
-                match = " ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
                 placeholders = ", ".join("?" for _ in wanted)
                 by_number = self._conn.execute(
                     f"SELECT i.* FROM issue_index i WHERE {base_conds} AND i.number IN ({placeholders}) "
@@ -2555,18 +2558,18 @@ class Database:
                 by_text = self._conn.execute(
                     "SELECT i.* FROM issue_index_fts f JOIN issue_index i ON i.rowid = f.rowid "
                     f"WHERE issue_index_fts MATCH ? AND {base_conds} "
-                    "ORDER BY bm25(issue_index_fts) LIMIT ?",
+                    "ORDER BY bm25(issue_index_fts, 3.0, 1.0) LIMIT ?",
                     (match, *params, limit),
                 ).fetchall()
                 rows = list(by_number) + [r for r in by_text if r["number"] not in seen]
                 return [_index_entry_from_row(row) for row in rows[:limit]]
             if terms:
                 # Quote every term so reporter text can never inject FTS5 syntax.
-                match = " ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
                 sql = (
                     "SELECT i.* FROM issue_index_fts f JOIN issue_index i ON i.rowid = f.rowid "
                     f"WHERE issue_index_fts MATCH ? AND {base_conds} "
-                    "ORDER BY bm25(issue_index_fts) LIMIT ?"
+                    "ORDER BY bm25(issue_index_fts, 3.0, 1.0) LIMIT ?"
                 )
                 rows = self._conn.execute(sql, (match, *params, limit)).fetchall()
             elif wanted:
