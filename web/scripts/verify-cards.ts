@@ -3,14 +3,13 @@
  * CarterOmp Lifecycle Cards Verification Harness.
  * Drives headless Chrome to assert layout, contrast, interactions, and edge cases.
  */
-import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { StatusResponse } from "../src/types";
+import { VIEWPORT, applyTheme, clickCardCancel, resolveChrome } from "./chrome-harness.js";
 
-const VIEWPORT = { width: 1280, height: 720, deviceScaleFactor: 1 } as const;
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 // Optional browser driver: static import would make routine Yarn commands require it.
 const PUPPETEER_MODULE: string = "puppeteer-core";
@@ -40,43 +39,6 @@ interface CheckResult {
 
 const results: CheckResult[] = [];
 
-// Resolve a Chrome/Chromium binary. Walks the explicit path, PATH lookups, and
-// well-known absolute locations; each candidate is confirmed with fs.stat so a
-// directory or stale entry never wins.
-async function resolveChrome(explicit: string | undefined): Promise<string> {
-  const candidates: string[] = [];
-  const fromEnv = explicit ?? process.env.PUPPETEER_EXECUTABLE_PATH ?? process.env.CHROME_PATH;
-  if (fromEnv) candidates.push(fromEnv);
-  for (const name of ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "chrome"]) {
-    for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
-      const candidate = path.join(directory, name);
-      try {
-        await fs.access(candidate, constants.X_OK);
-        candidates.push(candidate);
-        break;
-      } catch {
-        // not on PATH — try the next directory
-      }
-    }
-  }
-  candidates.push(
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/snap/bin/chromium",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  );
-  for (const candidate of candidates) {
-    try {
-      const stat = await fs.stat(candidate);
-      if (stat.isFile()) return candidate;
-    } catch {
-      // not present — try the next candidate
-    }
-  }
-  throw new Error("No Chrome/Chromium found. Pass --chrome <path> or set PUPPETEER_EXECUTABLE_PATH.");
-}
 
 const baseStatus: StatusResponse = {
   runtime: {
@@ -315,7 +277,8 @@ async function main(): Promise<void> {
   const outDir = path.resolve(dirname, "../verify-out/carter_omp-lifecycle-cards");
   await fs.mkdir(path.join(outDir, "shots"), { recursive: true });
 
-  const chrome = await resolveChrome(undefined);
+  const chromeFlag = process.argv.indexOf("--chrome", 2);
+  const chrome = await resolveChrome(chromeFlag < 0 ? undefined : process.argv[chromeFlag + 1]);
   console.log(`Chrome resolved: ${chrome}`);
 
   const browser = await puppeteer.launch({
@@ -464,20 +427,10 @@ async function main(): Promise<void> {
   });
   await page.screenshot({ path: path.join(outDir, "shots/empty-dark.png") });
 
-  // Helper for applying theme
-  const applyTheme = async (themeName: "dark" | "light") => {
-    await page.evaluate((theme) => {
-      localStorage.setItem("omp-carter_omp-theme", theme);
-      document.documentElement.dataset.theme = theme;
-      document.documentElement.style.colorScheme = theme;
-    }, themeName);
-    await page.reload({ waitUntil: "networkidle0" });
-  };
-
   // 3. Populated state - Dark Theme
   statusMock = populatedStatus;
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await applyTheme("dark");
+  await applyTheme(page, "dark");
 
   const cards = await page.evaluate(() => {
     const elements = document.querySelectorAll(".rmp-card");
@@ -790,7 +743,7 @@ async function main(): Promise<void> {
   await page.screenshot({ path: path.join(outDir, "shots/populated-dark-replay.png") });
 
   // 4. Populated state - Light Theme
-  await applyTheme("light");
+  await applyTheme(page, "light");
 
   const lightThemeChecks = await page.evaluate(() => {
     const getLuminance = (str: string): number => {
@@ -881,7 +834,7 @@ async function main(): Promise<void> {
 
   // Reload page to parse with read-only config
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await applyTheme("dark");
+  await applyTheme(page, "dark");
 
   const readonly = await page.evaluate(() => {
     const bar = document.querySelector(".rmp-trigger-bar");
@@ -912,7 +865,7 @@ async function main(): Promise<void> {
   // 6. Responsive check
   await page.setViewport({ width: 380, height: 720 });
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await applyTheme("dark");
+  await applyTheme(page, "dark");
 
   const responsiveOk = await page.evaluate(() => {
     const grid = document.querySelector(".rmp-card-grid");
@@ -1029,7 +982,7 @@ async function main(): Promise<void> {
   customIndexHtml = replayHtml;
   statusMock = populatedStatus;
   await page.goto(BASE_URL, { waitUntil: "networkidle0" });
-  await applyTheme("dark");
+  await applyTheme(page, "dark");
 
   // A. Retry click — exactly one POST /api/trigger {mode:"retry", delivery_id}
   //    carrying the replay token.
@@ -1052,12 +1005,7 @@ async function main(): Promise<void> {
   // B. Cancel click (confirm accepted) — exactly one POST /api/cancel
   //    {delivery_id} carrying the replay token.
   triggeredRequests.length = 0;
-  await page.evaluate(() => {
-    window.confirm = () => true;
-    const card = Array.from(document.querySelectorAll(".rmp-card")).find(c => c.querySelector(".rmp-card-id")?.textContent?.includes("octo/widget#2"));
-    const btn = card?.querySelector("button.danger") as HTMLElement | null;
-    btn?.click();
-  });
+  await clickCardCancel(page, "octo/widget#2", true);
   await sleep(100);
   const cancelReqs = triggeredRequests.filter(
     (r) => r.url.endsWith("/api/cancel") && r.body?.delivery_id === "run-del-2",
@@ -1072,12 +1020,7 @@ async function main(): Promise<void> {
   // C. Cancel click (confirm dismissed) — verbatim confirm gate suppresses the
   //    request entirely; assert zero /api/cancel requests fire.
   triggeredRequests.length = 0;
-  await page.evaluate(() => {
-    window.confirm = () => false;
-    const card = Array.from(document.querySelectorAll(".rmp-card")).find(c => c.querySelector(".rmp-card-id")?.textContent?.includes("octo/widget#2"));
-    const btn = card?.querySelector("button.danger") as HTMLElement | null;
-    btn?.click();
-  });
+  await clickCardCancel(page, "octo/widget#2", false);
   await sleep(100);
   const dismissedCancelReqs = triggeredRequests.filter((r) => r.url.endsWith("/api/cancel"));
   results.push({
