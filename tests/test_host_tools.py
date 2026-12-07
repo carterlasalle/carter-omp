@@ -1167,6 +1167,7 @@ def _review_bindings(
     transport: httpx.MockTransport,
     *,
     platform: str = "github",
+    classified: bool = True,
 ) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread]:
     github = GitHubClient("token", transport=transport, platform=platform)
     loop, thread = _make_loop_in_background()
@@ -1206,6 +1207,9 @@ def _review_bindings(
         session_dir=str(bindings.workspace.session_dir),
         pr_number=99,
     )
+    if classified:
+        # `submit_pr_review` requires a persisted `classify_pr` first.
+        db.log_tool_call(issue_key=bindings.issue_key, tool="classify_pr", args={"rank": "review:p2"})
     return bindings, loop, thread
 
 
@@ -1284,6 +1288,28 @@ def test_classify_pr_rejects_bad_rank(db: Database, tmp_path: Path) -> None:
     finally:
         _stop_loop(loop, t)
 
+
+def test_submit_pr_review_requires_prior_classify_pr(db: Database, tmp_path: Path) -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(500, json={"message": "unexpected"})
+
+    bindings, loop, t = _review_bindings(db, tmp_path, httpx.MockTransport(handler), classified=False)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "submit_pr_review")
+        with pytest.raises(RpcCommandError, match="classify_pr"):
+            tool.execute({"body": "lgtm"}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert requests == []
+    row = db._conn.execute(  # noqa: SLF001
+        "SELECT error FROM tool_calls WHERE issue_key=? AND tool='submit_pr_review'", (bindings.issue_key,)
+    ).fetchone()
+    assert row is not None and "classify_pr" in row[0]
+    assert not db.has_successful_tool_call(bindings.issue_key, "submit_pr_review")
 
 def test_pr_review_comment_stages_and_submit_flushes_one_comment_review(db: Database, tmp_path: Path) -> None:
     captured: dict[str, Any] = {}
@@ -2673,12 +2699,13 @@ def test_gh_open_pr_rejects_wrong_identity_before_push_or_pr(db: Database, tmp_p
         _stop_loop(loop, thread)
 
 
-def test_gh_open_pr_scopes_identity_gate_to_requested_base(db: Database, tmp_path: Path) -> None:
+@pytest.mark.parametrize("tool_name", ["gh_open_pr", "gh_push_branch"])
+def test_publish_scopes_identity_gate_to_requested_base(db: Database, tmp_path: Path, tool_name: str) -> None:
     """`base` override: only commits beyond `origin/<base>` must be bot-authored.
 
     Gitflow repo: default `main`, integration branch `develop` carries a
-    maintainer commit. A bot fix on top of `develop` opened with
-    `base="develop"` must push and open the PR against `develop`.
+    maintainer commit. A bot fix on top of `develop` published with
+    `base="develop"` must push (and open the PR against `develop`).
     """
     import os
     import subprocess
@@ -2790,10 +2817,14 @@ def test_gh_open_pr_scopes_identity_gate_to_requested_base(db: Database, tmp_pat
             session_dir=str(ws.session_dir),
         )
         db.set_issue_classification(bindings.issue_key, "bug")
-        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
-        body = "## Repro\nrepro\n\n## Cause\napp/module.py:1 — cause\n\n## Fix\nfix\n\n## Verification\nran tests\n\nFixes #42\n"
-        tool.execute({"title": "fix: x", "body": body, "base": "develop"}, _ctx())
-        assert pr_bases == ["develop"]
+        tool = next(x for x in build(bindings) if x.name == tool_name)
+        if tool_name == "gh_open_pr":
+            body = "## Repro\nrepro\n\n## Cause\napp/module.py:1 — cause\n\n## Fix\nfix\n\n## Verification\nran tests\n\nFixes #42\n"
+            tool.execute({"title": "fix: x", "body": body, "base": "develop"}, _ctx())
+            assert pr_bases == ["develop"]
+        else:
+            tool.execute({"base": "develop"}, _ctx())
+            assert pr_bases == []
         pushed_parent = subprocess.run(
             ["git", "-C", str(bare), "rev-parse", f"refs/heads/{ws.branch}^"],
             capture_output=True,
