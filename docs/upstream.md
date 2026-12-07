@@ -176,6 +176,22 @@ tenth is `c4d3204` itself, recorded below.
   commit message. Ported to `src/carter_omp/config.py`,
   `src/carter_omp/natives_cache.py`, `tests/test_natives_cache.py`, and
   `tests/test_permissions_e2e.py`.
+- `896baa81f87dbccb17ed2ca99b4fc6a58034f61c` (2026-12-01; this watch notice,
+  carter-omp#112) — eleven `python/robomp` commits since `35d76ddd82`.
+  Ported: the duplicate-close flow (`8766055050` `gh_close_duplicate`, OR/ranked
+  index search, `duplicate_candidates` kickoff candidates, `state_reason`
+  plumbing, reopen-clears-verdict + duplicate-comment silence, prompt/toml
+  workflow updates), `b886e84355` push-branch `base` pre-publish scope,
+  `4cba41ba55` slot-owned `/tmp` sweep on reap (via `asyncio.to_thread`),
+  `25a1c0e12e` single x86-64-v2 addon key, `de21c0ac45` tool-command comment
+  wording, and the `b16ab958a5`/`e032f954c9` paused-pool status-contract
+  harness (`tests/paused_pool.py`) plus `6e91ece936`/`b1a3ae0b07` shared
+  chrome-harness web refactor. Ports target the extracted paths with the
+  usual renames (`robomp` → `carter_omp`, `farm/*` → `carter-omp/*`); the
+  `gh_close_duplicate` tool registers under carter's `Capability.COMMENT`
+  gate and `persona.kickoff` keeps carter's `thread=` param with `candidates`
+  defaulting to `None`. `AGENTS.md`/`README.md` one-liners have no carter
+  counterpart (bug-corpus pointer / no duplicate section). Fixes carter-omp#112.
 ### Reviewed, not ported
 
 - `6647b0bf145cbc409a4d37d7911e52e1d660ad84` (2026-09-24) `chore: branding` —

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from carter_omp import persona
-from carter_omp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
+from carter_omp.github_client import CommentInfo, IssueIndexEntry, IssueInfo, PullRequestInfo, RepoInfo
 from carter_omp.sandbox import Workspace
 from carter_omp.worker import DirectiveInfo, ReleaseTaskContext, ThreadMessage
 
@@ -386,3 +386,27 @@ def test_authority_section_only_for_maintainer_triggers() -> None:
     assert "`label`" in block
     assert "do not defer" in block
     assert "maintainer judgment" in block
+
+
+def test_kickoff_lists_duplicate_candidates_with_state() -> None:
+    original = IssueIndexEntry(
+        repo="octo/widget",
+        number=10,
+        is_pull_request=False,
+        title="Ctrl+C kills subagents",
+        body="",
+        state="closed",
+        state_reason="not_planned",
+        merged_at="",
+        author="bob",
+        labels=(),
+        comments=0,
+        created_at="",
+        updated_at="",
+        html_url="",
+    )
+    out = persona.kickoff(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), candidates=[original])
+    assert "- #10 (issue, closed (not_planned)) Ctrl+C kills subagents" in out
+    # Unknown (index not built) must not read as "no duplicates exist".
+    unknown = persona.kickoff(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), candidates=None)
+    assert "gh_search_issues" in unknown.split("Closest matches", 1)[1].split("---", 1)[0]
