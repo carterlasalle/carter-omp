@@ -316,3 +316,16 @@ tenth is `c4d3204` itself, recorded below.
   recorded under Ported above. The merge commit `35d76ddd82` itself carries
   no `python/robomp` / `python/omp-rpc` hunks beyond those renames. Nothing
   further to port. Fixes carter-omp#105.
+- `de21c0ac454b1a66d8dfff32b0ed4751a08f809b` (2026-11-21; this watch
+  notice, carter-omp#109) — `feat(tools)!: replaced xd:// devices with bash
+  tool commands`. Reviewed `35d76ddd82..de21c0ac` for `python/robomp` /
+  `python/omp-rpc`: the range's single commit touches only
+  `python/robomp/src/worker.py` (`_on_tool_end` / `_on_host_tool_completed`
+  comments) and `python/robomp/tests/test_worker.py` (docstring), rewording
+  `xd:// device dispatches` / ``write xd://X`` to `tool commands run inside
+  a bash call`. Not ported: the rewording describes the post-18.2 runtime
+  where discoverable tools mount as bash commands; carter pins
+  `OMP_VERSION=18.2.11` (`Dockerfile`) and `vendor/omp-rpc` still documents
+  `xd://` device dispatch (`src/omp_rpc/client.py`, `README.md`), so the new
+  wording would misdescribe current behavior. Comment-only, no behavior
+  change; no new diff. Fixes carter-omp#109.
