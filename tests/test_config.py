@@ -126,6 +126,7 @@ def test_pr_review_skip_bots_normalize_csv_entries(monkeypatch: pytest.MonkeyPat
     cfg = Settings()  # type: ignore[call-arg]
     assert cfg.pr_review_skip_bots == frozenset({"renovate-bot"})
 
+
 @pytest.mark.parametrize(
     ("raw_login", "expected"),
     [

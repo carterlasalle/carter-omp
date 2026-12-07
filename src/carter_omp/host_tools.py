@@ -3525,6 +3525,7 @@ def _filter_anchorable_comments(staged: list[Any], files: list[PullRequestFileIn
             dropped.append(c)
     return anchorable, dropped
 
+
 # trace:v1 id=impl.host-tools-submit-pr-review work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
     # trace:v1 id=impl.host-tools-submit-pr-review-execute work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
@@ -3538,6 +3539,7 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
         if not isinstance(body, str) or not body.strip():
             msg = "submit_pr_review requires a non-empty 'body'."
             _audit(bindings, "submit_pr_review", args, error=msg)
+            _raise_command(msg)
         # The review's evidence belongs to the head `fetch_pr` showed. If the
         # PR moved since, findings would anchor to code nobody reviewed; make
         # the agent re-fetch rather than publish a stale verdict (audit 8).

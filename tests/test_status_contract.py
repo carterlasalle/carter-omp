@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
 from carter_omp.config import Settings, reset_settings_cache
 from carter_omp.db import get_database
 from carter_omp.server import create_app

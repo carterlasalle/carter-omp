@@ -1425,6 +1425,7 @@ def test_submit_pr_review_requires_prior_classify_pr(db: Database, tmp_path: Pat
     assert row is not None and "classify_pr" in row[0]
     assert not db.has_successful_tool_call(bindings.issue_key, "submit_pr_review")
 
+
 def test_pr_review_comment_stages_and_submit_flushes_one_comment_review(db: Database, tmp_path: Path) -> None:
     captured: dict[str, Any] = {}
 

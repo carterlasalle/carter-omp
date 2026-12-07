@@ -1117,7 +1117,6 @@ class _AgentActivityWatch:
                 return
 
 
-# trace:v1 id=impl.worker-rpc-blocking work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 _AUDIT_ARGS_MAX_CHARS = 4000
 
 
@@ -1143,6 +1142,7 @@ def _tool_result_text(result: Any) -> str:
     )
 
 
+# trace:v1 id=impl.worker-rpc-blocking work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _run_rpc_blocking(
     inputs: TaskInputs,
     *,
@@ -1156,6 +1156,7 @@ def _run_rpc_blocking(
 
     tools_called: set[str] = set()
     custom_tools = host_tools.build(bindings)
+    host_tool_names = frozenset(tool.name for tool in custom_tools)
     # Arguments of in-flight calls, keyed by tool call id; each entry is dropped
     # on the call's end event.
     pending_tool_args: dict[str, Any] = {}
@@ -1411,6 +1412,7 @@ def _run_rpc_blocking(
             client.on_tool_execution_end(_on_tool_end)
             client.on_host_tool_completed(_on_host_tool_completed)
             client.on_message_update(_on_msg)
+
             # trace:v1 id=impl.worker-on-message-end work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
             def _on_message_end(event: Any) -> None:
                 message = getattr(event, "message", None)

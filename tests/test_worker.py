@@ -1124,6 +1124,7 @@ async def test_run_rpc_does_not_reaudit_errors_raised_inside_execute(
 
     assert ledger.rows == []
 
+
 # ---------------------------------------------------------------------------
 # Dirty-state watchdog
 # ---------------------------------------------------------------------------

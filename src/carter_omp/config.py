@@ -626,7 +626,6 @@ class Settings(BaseSettings):
         items = [piece.strip().lstrip("@").lower() for piece in self.pr_review_skip_bots_raw.split(",")]
         return frozenset(item for item in items if item)
 
-
     # trace:v1 id=impl.config-maintainer-logins work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
     @property
     def maintainer_logins(self) -> frozenset[str]:

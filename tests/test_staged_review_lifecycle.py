@@ -110,6 +110,8 @@ def _review_bindings(
         session_dir=str(bindings.workspace.session_dir),
         pr_number=99,
     )
+    # submit_pr_review requires a prior persisted classify_pr.
+    db.log_tool_call(issue_key=bindings.issue_key, tool="classify_pr", args={"rank": "review:p2"})
     return bindings, loop, thread
 
 
