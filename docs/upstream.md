@@ -316,3 +316,23 @@ tenth is `c4d3204` itself, recorded below.
   recorded under Ported above. The merge commit `35d76ddd82` itself carries
   no `python/robomp` / `python/omp-rpc` hunks beyond those renames. Nothing
   further to port. Fixes carter-omp#105.
+- `01e750fea6412dace95d7efedfd408520e2514a9` (2026-12-06; this watch notice,
+  carter-omp#115) — reviewed `35d76ddd82..01e750fea6` for `python/robomp` /
+  `python/omp-rpc`. Ported: the bot-author skip list (`01e750fea6` #17871,
+  `CARTER_OMP_PR_REVIEW_SKIP_BOTS`), the configurable agent event history
+  limit (`220c34bc89` #18169, `CARTER_OMP_MAX_EVENT_HISTORY`), the
+  pre-execute host-tool rejection audit + classify-before-submit gate
+  (`ade4d525ea` #17358), the bounded interrupted-delivery recovery
+  (`c516564b3e` #17357: `crash_count` / `resume_on_start`, immediate resume
+  on graceful stop), the slot-owned `/tmp` sweep (`4cba41ba55`), the
+  single-addon target triple (`25a1c0e12e`: drop `TARGET_VARIANT`), the
+  `gh_push_branch` base override (`b886e84355`), the `gh_close_duplicate`
+  close flow with duplicate candidates + FTS OR semantics + reopen clears
+  verdict (`8766055050`, gated on COMMENT), the user-caused merit gate
+  (`068535f989`), the paused-pool status-contract tests (`b16ab958a5` /
+  `e032f954c9`, merge `896baa81f8`), and the web chrome harness +
+  `--chrome` flag (`6e91ece936` / `b1a3ae0b07`, adapted to the standalone
+  Yarn setup). Skipped as comment-only or diverged: `de21c0ac45` xd-device
+  wording (pinned 18.2.11 transport), `6e91ece936` contrast-probe dedup
+  beyond the harness swap, and the remaining `b1a3ae0b07` non-web hunks.
+  Fixes carter-omp#115.

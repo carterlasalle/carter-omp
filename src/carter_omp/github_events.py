@@ -566,6 +566,7 @@ def _pr_review_pr(
         issue_key(repo, number),
         f"pull_request.{action}",
         submitter=login,
+        association=assoc,
     )
 
 
