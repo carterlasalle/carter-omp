@@ -9,7 +9,7 @@
 [![ci](https://github.com/carterlasalle/carter-omp/actions/workflows/ci.yml/badge.svg)](https://github.com/carterlasalle/carter-omp/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![Yarn](https://img.shields.io/badge/Yarn-4.9.2-2C8EBB?logo=yarn&logoColor=white)
-![OMP](https://img.shields.io/badge/OMP-18.2.11-8A2BE2)
+![OMP](https://img.shields.io/badge/OMP-19.7.0-8A2BE2)
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [Operator workflow](#operator-workflow) · [Safety model](#safety-model) · [Documentation](#documentation)
 

@@ -67,11 +67,12 @@ command -v omp >/dev/null 2>&1 || {
 }
 
 mkdir -p /data/workspaces /data/workspaces/_pool /data/logs
-# Persistent build caches under the /data volume. CARGO_HOME,
-# CARGO_TARGET_DIR, and RUSTUP_HOME are pinned to these paths in the image ENV
-# so every per-issue worktree shares one cargo target/toolchain. Bun install
-# cache is workspace-private; a shared cache is unsafe across slot users
-# because bun may chmod/chown its cache root to the first writer.
+# Persistent build caches under the /data volume. The Rust toolchain lives in
+# the image (RUSTUP_HOME=/usr/local/rustup); CARGO_HOME points at the shared
+# group-writable registry cache below, while CARGO_TARGET_DIR is per workspace
+# (set by the worker) because cargo holds an exclusive build-directory lock.
+# Bun install cache is workspace-private; a shared cache is unsafe across slot
+# users because bun may chmod/chown its cache root to the first writer.
 mkdir -p /data/cache/cargo /data/cache/cargo-target /data/cache/rustup /data/natives-cache
 chown root:root /data/natives-cache
 chmod 0700 /data/natives-cache

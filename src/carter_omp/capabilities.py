@@ -109,7 +109,7 @@ def capabilities_for(task: str) -> frozenset[Capability]:
 
 
 # Explicit minimal OMP built-in tool set, verified against
-# @oh-my-pi/pi-coding-agent 18.2.11 `src/tools/builtin-names.ts`.
+# @oh-my-pi/pi-coding-agent 19.7.0 `src/tools/builtin-names.ts`.
 # All GitHub side effects go through carter-omp host tools; all source
 # mutations stay in the current isolated worktree.
 OMP_BUILTIN_TOOLS: tuple[str, ...] = (
@@ -121,6 +121,7 @@ OMP_BUILTIN_TOOLS: tuple[str, ...] = (
     "glob",
     "lsp",
     "task",
+    "wait",
     "todo",
     "ast_edit",
     "debug",

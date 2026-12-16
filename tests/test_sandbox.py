@@ -974,6 +974,9 @@ def test_prepare_slot_runtime_env_returns_workspace_private_paths_without_chown(
     # read-only root-owned template home; their caches stay workspace-private.
     assert env["COREPACK_HOME"] == str(ws.root / ".omp-xdg" / "cache" / "corepack")
     assert env["NPM_CONFIG_CACHE"] == str(ws.root / ".omp-xdg" / "cache" / "npm")
+    # Cargo's build-directory lock is exclusive per target dir; sharing one
+    # across slots serializes builds, so each workspace gets its own target.
+    assert env["CARGO_TARGET_DIR"] == str(ws.root / "cargo-target")
     for base in (
         ws.root / ".omp-xdg" / "data",
         ws.root / ".omp-xdg" / "state",
@@ -2555,6 +2558,7 @@ def _seed_reclaimable_workspace(mgr: SandboxManager, repo: str, number: int) -> 
         ".omp-xdg/state/omp",
         ".omp-tmp",
         "artifacts",
+        "cargo-target/debug",
     ):
         (ws_root / rel).mkdir(parents=True)
     (ws_root / "repo/node_modules/left-pad/index.js").write_text("x", encoding="utf-8")
@@ -2581,6 +2585,8 @@ def test_reclaim_workspace_caches_strips_dep_caches_and_preserves_state(tmp_path
     assert not (ws_root / "repo/packages/tui/node_modules").exists()
     assert not (ws_root / ".omp-xdg/cache").exists()
     assert not (ws_root / ".omp-tmp").exists()
+    # Per-workspace cargo target survives so retries/resumes reuse build output.
+    assert (ws_root / "cargo-target/debug").is_dir()
     assert (ws_root / "repo/src/keep.ts").read_text(encoding="utf-8") == "keep"
     assert (ws_root / ".omp-session/session.jsonl").exists()
     assert (ws_root / ".omp-xdg/state/omp/state.json").exists()

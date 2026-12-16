@@ -17,11 +17,18 @@
 #     docker compose up -d --build
 ###############################################################################
 
-# Pinned OMP release. Bump deliberately; keep vendor/omp-rpc in sync.
-# Checksums from the v18.2.11 SHA256SUMS.txt release asset.
-ARG OMP_VERSION=18.2.11
-ARG OMP_SHA256_X64=97cf39557bf3d98327dd4c9814380b7e6bcb76e41169edd9b0ff30424c733a2a
-ARG OMP_SHA256_ARM64=c115f95a0a0081d3724a3c878231fb8c3b2fdb25ad5ad6c3b30d152a82b3939e
+# Pinned OMP release. Bump deliberately; keep vendor/omp-rpc in sync (same
+# release tag's sdk/python/omp-rpc tree).
+# Checksums from the v19.7.0 SHA256SUMS.txt release asset.
+ARG OMP_VERSION=19.7.0
+ARG OMP_SHA256_X64=105989583211dddb13a9c56c0e671f380e33f15ab7f7e4a04250e7eaa441a216
+ARG OMP_SHA256_ARM64=00f305e4c1f233ff96893ed0c2483a00caa2b73277da087e3d6284c4c9372435
+# Rustup-init is baked so Rust repos (e.g. scc) have cargo/rustc/clippy/rustfmt
+# from the first tool call. Slots have no root and a read-only HOME, so they
+# cannot bootstrap a toolchain at run time.
+ARG RUSTUP_VERSION=1.29.3
+ARG RUSTUP_SHA256_X64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUSTUP_SHA256_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
 ARG BUN_VERSION=1.3.12
 # Node.js runtime, shipped next to Bun: `bun run <script>` delegates a
 # node-shebang `.bin` entrypoint to the `node` on PATH, and silently substitutes
@@ -54,6 +61,9 @@ FROM python:${PYTHON_VERSION}-slim AS runtime
 ARG OMP_VERSION
 ARG OMP_SHA256_X64
 ARG OMP_SHA256_ARM64
+ARG RUSTUP_VERSION
+ARG RUSTUP_SHA256_X64
+ARG RUSTUP_SHA256_ARM64
 ARG BUN_VERSION
 ARG NODE_VERSION
 ARG NODE_SHA256_X64
@@ -106,6 +116,28 @@ RUN case "${TARGETARCH:-amd64}" in \
     && mv /tmp/omp /usr/local/bin/omp \
     && chmod +x /usr/local/bin/omp \
     && omp --version
+
+# Rust toolchain, checksum-verified rustup-init, minimal profile + clippy and
+# rustfmt (scc runs both). RUSTUP_HOME stays in the image; runtime CARGO_HOME
+# points at the group-writable /data cache so slots share the registry cache
+# without root. CARGO_TARGET_DIR is set per workspace by the worker.
+RUN case "${TARGETARCH:-amd64}" in \
+        arm64) RUSTUP_ARCH=aarch64-unknown-linux-gnu; RUSTUP_SHA256="${RUSTUP_SHA256_ARM64}" ;; \
+        *) RUSTUP_ARCH=x86_64-unknown-linux-gnu; RUSTUP_SHA256="${RUSTUP_SHA256_X64}" ;; \
+    esac \
+    && curl -fsSL -o /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${RUSTUP_ARCH}/rustup-init" \
+    && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
+        /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain stable \
+    && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
+        /usr/local/cargo/bin/rustup component add clippy rustfmt \
+    && rm -f /tmp/rustup-init \
+    && chmod -R a+rX /usr/local/rustup /usr/local/cargo \
+    && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo /usr/local/cargo/bin/cargo --version \
+    && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo /usr/local/cargo/bin/rustc --version \
+    && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo /usr/local/cargo/bin/cargo clippy --version
 
 # Bun is required only as the OMP runtime fallback (pinned npm package path);
 # carter-omp's own JS development uses Yarn (see web/).
@@ -195,7 +227,12 @@ RUN pip install --no-cache-dir uv \
 # default `python` is system python. Point PATH at the venv so runtime
 # `python -m carter_omp` and the `carter-omp` console script resolve there.
 ENV VIRTUAL_ENV=/app/.venv
-ENV PATH="/app/.venv/bin:${PATH}"
+# Rust: toolchain/proxies baked above; shared registry cache in /data; the
+# worker overrides CARGO_TARGET_DIR per workspace (cargo locks a target dir
+# for the whole build, so a single shared target serializes all slots).
+ENV RUSTUP_HOME=/usr/local/rustup
+ENV CARGO_HOME=/data/cache/cargo
+ENV PATH="/app/.venv/bin:/usr/local/cargo/bin:${PATH}"
 
 # Host agent config is mounted read-only under /srv/agent-home-stage with
 # host-controlled permissions (see compose.yaml). The entrypoint copies it

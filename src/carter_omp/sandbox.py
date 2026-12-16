@@ -707,10 +707,12 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
     only as a safety net for callers that bypass ``ensure_workspace`` (unit
     tests) or for the case where a runtime dir was deleted mid-process.
 
-    Cargo/rustup/target caches live under ``/data/cache/*`` (container ENV)
-    and are group-shared via ``omp``. Bun's install cache is explicitly
-    workspace-private because bun chmod/chowns its cache root, which makes a
-    cross-slot shared cache a permanent source of permission failures.
+    Cargo/rustup homes live under the container ENV (``/data/cache/cargo`` and
+    ``/usr/local/rustup``) and are group-shared via ``omp``; the cargo build
+    target is workspace-private because cargo locks a target directory for the
+    whole build. Bun's install cache is explicitly workspace-private because
+    bun chmod/chowns its cache root, which makes a cross-slot shared cache a
+    permanent source of permission failures.
     """
     tmpdir = _prepare_slot_tmpdir(workspace, slot_uid)
     xdg_root = workspace.root / ".omp-xdg"
@@ -751,6 +753,14 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
         # cache, like everything else here.
         "COREPACK_HOME": str(corepack_cache),
         "NPM_CONFIG_CACHE": str(npm_cache),
+        # Cargo locks a target directory for the duration of a build, so a
+        # shared /data/cache/cargo-target serializes every concurrent slot (and
+        # a waiting cargo emits no agent events). Keep one target per workspace
+        # outside repo/ (clean-diff check) and outside .omp-tmp/ (reclaimed
+        # after each event), so retries and --continue resumes reuse compiled
+        # artifacts. Registry/toolchain stay shared via image env CARGO_HOME/
+        # RUSTUP_HOME.
+        "CARGO_TARGET_DIR": str(workspace.root / "cargo-target"),
     }
 
 

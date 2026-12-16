@@ -12,8 +12,38 @@ provides:
 - automatic protocol v2 negotiation, lossless chunk reassembly, and stable message pagination
 - a process-backed client that manages request correlation over stdio
 - typed per-event listeners plus a typed catch-all notification hook
-- helpers for collecting prompt runs and handling extension UI requests in manual or headless mode
+- helpers for collecting prompt runs (correlated by each prompt's `prompt_result`)
+  and handling extension UI requests in manual or headless mode
+- session binding (`open_session`) and server-side event filtering (`set_event_filter`)
+- goal mode, session history/tree reads, slash-command discovery, subagent
+  observation and control, live voice, OAuth login, handoff, and composer word prediction
 - typed host-tool helpers so Python RPC owners can expose custom tools with JSON Schema metadata
+
+## Generated from the wire schema
+
+Protocol types, their decoders, every command method, and every `on_<frame type>`
+listener live in `omp_rpc/_wire.py`, generated from the RPC wire schema in
+`packages/coding-agent/src/modes/rpc/wire` (also emitted as the language-neutral
+`rpc-wire.schema.json`). After changing the schema, regenerate from the repo root:
+
+```bash
+bun run gen:rpc
+```
+
+`packages/coding-agent/test/rpc-wire` fails when the committed outputs are stale or
+when the schema drifts from the server's own types. Decoding follows the schema:
+
+- records are frozen, keyword-only dataclasses with snake_case fields; required
+  fields are validated, unknown keys are dropped, and fields older servers omit
+  take their documented defaults
+- messages, content blocks, usage, and assistant streaming events are open
+  records (`TypedDict`s): only the `role`/`type` discriminator is checked and every
+  key is kept, so persisted messages missing newer fields still decode
+- a frame whose `type` this client does not model arrives as `UnknownNotification`
+
+Hand-written code covers what the schema cannot express: process lifecycle,
+prompt correlation (`prompt`, `prompt_and_wait`, `wait_for_settled`), message
+paging, todo seeding, extension UI replies, and host tool/URI dispatch.
 
 ## Basic Usage
 
@@ -42,9 +72,13 @@ with RpcClient(
     no_rules=True,
     tools=("read", "edit", "write"),
     append_system_prompt="Focus on reproducible benchmark behavior.",
+    no_ui=True,
 ) as client:
     print(client.get_state().thinking_level)
 ```
+
+`no_ui=True` passes `--no-ui`: extensions run headless and never send dialog
+`extension_ui_request` frames to the host.
 
 For orchestration hosts, the wrapper also exposes typed event hooks and a simple
 way to seed todos before the first prompt:
@@ -99,6 +133,201 @@ with RpcClient(
     print(client.get_state().session_id)
 ```
 
+## Prompt Results
+
+Every accepted `prompt` / `abort_and_prompt` ends with exactly one
+`prompt_result` frame carrying the prompt's request id, emitted when the agent
+yields after the prompt. `prompt()` and `abort_and_prompt()` return that
+request id, and `on_prompt_result()` delivers each typed `PromptResultEvent`:
+
+```python
+from omp_rpc import PromptResultEvent, RpcClient
+
+def on_result(result: PromptResultEvent) -> None:
+    if result.status == "error" and result.error is not None:
+        print(result.id, result.error.message, result.error.http_status, result.error.retryable)
+
+with RpcClient(no_session=True) as client:
+    client.on_prompt_result(on_result)
+    request_id = client.prompt("Summarize the repo")
+    client.wait_for_idle()
+```
+
+`prompt_and_wait()` waits for its own `prompt_result` rather than the first
+terminal `agent_end`, so a late `agent_end` from an earlier run cannot end it
+early. The returned `PromptTurn.result` holds that `PromptResultEvent`
+(`status` is `"completed"`, `"aborted"`, or `"error"`); it is `None` when the
+server handled the prompt locally (e.g. a slash command) and answered with
+`agentInvoked: false`. `wait_for_idle()` returns once every prompt this client
+submitted has received its `prompt_result`.
+
+### Yielded vs. settled
+
+A yield is not the end of the session: async bash/task/eval jobs or queued
+messages can wake it for follow-up runs. `PromptResultEvent.session_settled` is
+`True` when nothing will wake the session again. When it is `False`, the server
+sends a `session_settled` frame once that background work has drained, after
+any follow-up runs it triggers. `get_state()` reports the same condition as
+`is_settled`, plus `has_pending_async_work`.
+
+`prompt_and_wait()` returns at the agent's yield. `wait_for_settled()` waits
+until the session is done: it returns at once when `get_state().is_settled`,
+otherwise it blocks until the next `session_settled` frame.
+`on_session_settled()` subscribes to those frames.
+
+```python
+turn = client.prompt_and_wait("Kick off the long build in the background")
+if turn.result is not None and not turn.result.session_settled:
+    client.wait_for_settled(timeout=600)
+```
+
+Each `AgentEndEvent` also reports `yielded`: `True` when the agent finished its
+turn (it resumes only for queued input or background-job results), `False`
+while it continues its own work (retry, compaction, stop-time reminders).
+Older servers omit it (`None`); fall back to `is_terminal is not False`.
+`awaiting_async_work` is `True` on a non-terminal end whose only possible resume
+is a background-job result, which a cancelled job never delivers.
+
+`message_start`, `message_update`, and `message_end` events expose
+`message_id`, shared across one message's lifecycle and unique per process.
+
+## Session Binding and Event Filtering
+
+A pre-spawned process can bind to a host-keyed conversation directory, and a
+host that only needs a few event kinds can have the server drop the rest:
+
+```python
+with RpcClient() as client:
+    opened = client.open_session(session_dir="/var/lib/bot/sessions/thread-42")
+    print(opened.resumed, opened.session_id, opened.session_file)
+
+    client.set_event_filter(["message_end", "tool_execution_end"])
+    turn = client.prompt_and_wait("Continue where we left off")
+    client.set_event_filter(None)  # forward every session event again
+```
+
+`open_session()` continues the newest non-empty session in the directory (or,
+like `--continue` in a terminal with no record of its last session, the copy of
+that session's conversation with the newest turn when it went on in another
+file) or starts a fresh one there (`resumed=False`). Pass `provider=` and `model_id=` to
+use that model instead of the session's saved one. With `session_id=` (a lowercase
+UUID) it opens the session carrying that id instead, or starts one under it when
+none exists, so the host can key conversations by its own ids; combined with
+`session_dir=`, it looks only in that directory. To bind at launch instead, pass
+`session_id=` (and optionally `session_dir=`) to `RpcClient`: the process starts with
+`--session-id`, which opens or starts that session the same way, and `get_state()`
+reports it. Without `provider=` and `model_id=`, a saved model
+that can no longer be restored fails the call with `RpcCommandError` and the
+previous session stays active. The event filter applies only to
+session events; responses, `prompt_result`, and UI/host frames always arrive,
+so `prompt_and_wait()` still completes when `agent_end` is filtered out.
+
+## Removing Queued Messages
+
+`remove_queued_message(message, queue)` removes one matching prompt from the
+`"steering"` or `"followUp"` queue. `QueuedMessageQueue` and
+`RemoveQueuedMessageResult` are exported for typed callers:
+
+```python
+from omp_rpc import QueuedMessageQueue, RpcClient
+
+with RpcClient() as client:
+    client.follow_up("Review the diff")
+    queue: QueuedMessageQueue = "followUp"
+    result = client.remove_queued_message("Review the diff", queue)
+    print(result.removed)
+```
+
+Check `result.removed`, not the truthiness of the result object. `True` means the
+server removed the queued prompt; `False` means it did not, for example because
+the prompt was already claimed or no longer queued. This does not abort a running
+prompt. Native rejection, including an older server that does not support the
+command, raises `RpcCommandError`. Missing or non-boolean `removed` values raise
+`ValueError` rather than being treated as successful cancellation.
+
+`promote_queued_message(message)` moves one matching follow-up, with its hidden
+attachment context, to the end of the steering queue without resending it.
+Check `result.promoted` on the returned `PromoteQueuedMessageResult`; `False`
+means no matching follow-up was still queued. Never fall back to `steer()`,
+which would enqueue a duplicate. Unsupported servers raise `RpcCommandError`,
+and missing or non-boolean `promoted` values raise `ValueError`.
+
+## Goal Mode
+
+`goal(op, ...)` drives the same goal lifecycle as the interactive `/goal`
+command. Every op returns a `GoalResult` (`goal` and `state` are `None` when the
+session has no goal), `get_state().goal` carries the current `GoalModeState`, and
+`on_goal_updated()` reports every change, including ones made by the agent's
+`goal` tool:
+
+```python
+result = client.goal("create", objective="Ship the parser rewrite", token_budget=200_000)
+print(result.goal.status if result.goal else None)  # "active"
+client.goal("pause")
+client.goal("resume")
+client.goal("drop")
+```
+
+Goal turns continue on their own only when the server's `goal.continuationModes`
+setting contains `"rpc"`. Refusals (plan mode, an existing goal, `goal.enabled`
+off) raise `RpcCommandError`.
+
+## History, Commands, and Thinking Levels
+
+- `get_entries(since=None)` returns `SessionEntries`: OMP-native `SessionEntry`
+  objects (raw dicts) in append order plus `leaf_id`. With `since`, only entries
+  strictly after that entry id; an unknown id raises `RpcCommandError` with
+  `code == "unknown_since"`.
+- `get_tree()` returns the raw session tree as `SessionTree`.
+- `get_available_commands()` returns typed `AvailableSlashCommand`s;
+  `on_available_commands_update()` receives the same catalog at startup and
+  whenever it changes.
+- `get_available_thinking_levels()` returns the live model's selectable levels,
+  `"off"` first.
+
+## Subagents
+
+Subagent frames are off by default. Select a level, then subscribe:
+
+```python
+client.set_subagent_subscription("progress")  # or "events" for full session events
+client.on_subagent_lifecycle(lambda e: print(e.payload.id, e.payload.status))
+client.on_subagent_progress(lambda e: print(e.payload.agent, e.payload.progress.get("toolCount")))
+
+for snapshot in client.get_subagents():
+    page = client.get_subagent_messages(subagent_id=snapshot.id)
+    more = client.get_subagent_messages(subagent_id=snapshot.id, from_byte=page.next_byte)
+
+client.steer_subagent("OmpWorker", "Drop the glob, keep the direct path.")
+cancelled = client.cancel_subagent("OmpWorker")  # False when not running
+```
+
+At `"events"`, `on_subagent_event()` delivers each subagent's own session
+events as `SubagentEvent.payload.event` (an `UnknownNotification` when it cannot
+be parsed).
+
+## Live Voice, Login, Handoff, and Word Prediction
+
+- `live_start(voice=None, instructions=None)` starts a GPT live voice session
+  bound to this session and returns the voice in use; `live_mute(muted=None)`
+  sets or toggles the microphone; `live_stop()` ends it. `on_live_phase()`,
+  `on_live_levels()`, `on_live_transcript()`, and `on_live_end()` receive the
+  live frames.
+- `get_login_providers()` lists OAuth providers; `login(provider_id)` blocks
+  (up to 10 minutes) until credentials are stored. The flow arrives as UI
+  requests: an `open_url` request (prefer `launch_url` as the copy target) and,
+  for pasted-code providers, an `input` request answered with `send_ui_value()`.
+- `get_logout_accounts(provider_id)` lists a provider's stored credentials, active
+  first; `logout(provider_id, credential_id)` removes one and returns a
+  `LogoutResult` whose `remaining_source` names auth that still applies.
+- `handoff(custom_instructions=None)` returns a `HandoffResult`, or `None` when
+  no handoff was produced.
+- `predict_word(text, cursor)` returns ghost text for a host-rendered composer
+  (`cursor` is a UTF-16 offset) or `None`; report shown suggestions with
+  `predict_word_feedback(text, cursor, suggestion, accepted=...)`. It waits up to
+  155 seconds regardless of `request_timeout`, since a cold prediction daemon can
+  take that long; treat `RpcCommandError` as "no suggestion".
+
 ## Host-Owned Custom Tools
 
 RPC hosts can expose custom tools to the agent with JSON Schema metadata. The
@@ -143,13 +372,18 @@ If you want runtime conversion into a richer Python type, pass `decode=` to
 `host_tool(...)`. That lets you keep the JSON Schema contract on the wire while
 parsing the incoming argument object into a dataclass or model in the handler.
 
-`tool_execution_update`/`tool_execution_end` events for a top-level or
-`xd://` device dispatch carry the host tool's name, but a call made through the
-eval bridge only surfaces as the enclosing `eval` call. To observe which host
-tools actually ran regardless of dispatch path, subscribe with
+`tool_execution_update`/`tool_execution_end` events for a top-level call or a
+tool command run inside a `bash` call carry the host tool's name, but a call
+made through the eval bridge only surfaces as the enclosing `eval` call. To
+observe which host tools actually ran regardless of dispatch path, subscribe with
 `client.on_host_tool_completed(...)`; it receives a
 `HostToolCompletedEvent(tool_name, tool_call_id)` after `execute()` returns
 without raising.
+
+`host_tool(...)` also accepts `hidden=True` (register without enabling),
+`load_mode="essential" | "discoverable"` (how an enabled tool is presented;
+non-builtin names default to `"discoverable"`), and `reads_skill_uris=True` for
+tools that can read `skill://` content.
 
 ## Host-Owned URI Schemes
 
@@ -212,6 +446,37 @@ elif request.method in {"input", "editor"}:
     client.send_ui_value(request.id, "approved")
 ```
 
+After `client.set_ask_dialog(True)`, an extension's `ui.askDialog` sends one
+`ask` request carrying every question (`request.questions`) instead of one
+`select` per question. Answer with one `AskAnswer` per question, in order; hosts
+always offer free text, sent as `custom_input`:
+
+```python
+from omp_rpc import AskAnswer
+
+if request.method == "ask":
+    client.send_ui_answers(
+        request.id,
+        [AskAnswer(id=question.id, selected_options=(question.options[0].label,))
+         for question in request.questions or ()],
+    )
+```
+
+Servers without the command raise `RpcCommandError` from `set_ask_dialog`, so keep handling `select` as the fallback for extension `ui.askDialog` calls. This setting does not affect the `ask` tool.
+
+The `ask` tool sends one `form` request carrying the model's HTML form (`request.html`), without an enable command. RPC clients must handle this request; the tool no longer walks its fields through separate prompts. Answer with the submitted values by control `name`, as an HTML form would submit them (a checkbox group gives a list); omp checks them against the form:
+
+```python
+if request.method == "form":
+    client.send_ui_data(request.id, {"store": "sqlite", "ttl_days": 30})
+```
+
+A `<booldeck>` form answers each card by its `name` with `True` (yes) or `False` (no); leave skipped cards out:
+
+```python
+client.send_ui_data(request.id, {"n_plus_one": True, "stale_badge": False})
+```
+
 For non-interactive scripts, you can install a default headless policy instead of
 handling every request manually:
 
@@ -223,8 +488,12 @@ with RpcClient(model="anthropic/claude-sonnet-4-5") as client:
 ```
 
 That helper ignores passive UI notifications (`notify`, `setStatus`, `setWidget`,
-`setTitle`, `set_editor_text`), answers `confirm` with `False`, and cancels
-`select`/`input`/`editor` requests unless you provide explicit values.
+`setTitle`, `set_editor_text`), answers `confirm` with `False`, cancels
+`select`/`input`/`editor` requests unless you provide explicit values, and
+cancels `ask` requests.
+
+To keep extensions from issuing dialogs at all, start the client with
+`no_ui=True` (`--no-ui`).
 
 ## Error Handling and Retained History
 
@@ -275,4 +544,4 @@ full = assistant_text_with_thinking(message)
 ## Protocol Reference
 
 The canonical wire protocol still lives in the repo at
-[`docs/rpc.md`](../../docs/rpc.md).
+[`docs/rpc.md`](../../../docs/rpc.md).

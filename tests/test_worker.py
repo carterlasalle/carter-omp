@@ -14,7 +14,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -48,6 +48,8 @@ class _FakeRpcClient:
         self.set_todos_calls: list[list[dict]] = []
         self.get_todos_calls = 0
         self.stop_calls = 0
+        self.wait_for_settled_calls = 0
+        self.survivor_pids: tuple[int, ...] = ()
         self.mark_closed_calls: list[BaseException] = []
         _FakeRpcClient.instances.append(self)
 
@@ -86,6 +88,12 @@ class _FakeRpcClient:
 
     def stop(self) -> None:
         self.stop_calls += 1
+
+    def reap(self) -> bool:
+        return True
+
+    def wait_for_settled(self, timeout: float | None = None) -> None:
+        self.wait_for_settled_calls += 1
 
     def _mark_closed(self, error: BaseException) -> None:
         self.mark_closed_calls.append(error)
@@ -692,6 +700,69 @@ async def test_run_rpc_hard_timeout_stops_client_and_fails(
     from omp_rpc import RpcProcessExitError
 
     assert isinstance(fake.mark_closed_calls[0], RpcProcessExitError)
+
+
+def test_run_rpc_waits_for_background_session_to_settle(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OMP 19.x prompt_and_wait returns at the prompt yield even when a
+    background job can wake the session; the driver must wait for settled
+    before treating the turn as finished."""
+
+    class _Turn:
+        messages: list = []
+        events: list = []
+        assistant_text = "ok"
+        assistant_message = None
+        result = SimpleNamespace(session_settled=False)
+
+    monkeypatch.setattr(_FakeRpcClient, "prompt_and_wait", lambda self, prompt, timeout: _Turn())
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    worker._run_rpc_blocking(
+        inputs,
+        task_kind="triage_issue",
+        prompt="x",
+        bindings=bindings,  # type: ignore[arg-type]
+    )
+
+    fake = _FakeRpcClient.instances[0]
+    assert fake.wait_for_settled_calls == 1
+
+
+def test_managed_rpc_client_reaps_survivors_after_context_exit() -> None:
+    """`stop()` can return False while omp is still disposing; exiting the
+    client must keep polling `reap()` so the exited child is not left defunct."""
+
+    class _SurvivorClient:
+        def __init__(self) -> None:
+            self.entered = False
+            self.reaps = 0
+            self._pids: tuple[int, ...] = (4321,)
+
+        def __enter__(self) -> _SurvivorClient:
+            self.entered = True
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+        @property
+        def survivor_pids(self) -> tuple[int, ...]:
+            return self._pids
+
+        def reap(self) -> bool:
+            self.reaps += 1
+            if self.reaps >= 2:
+                self._pids = ()
+                return True
+            return False
+
+    client = _SurvivorClient()
+    with worker._managed_rpc_client(cast("worker.RpcClient", client)) as active:
+        assert active is client
+    assert client.entered is True
+    assert client.reaps == 2
+    assert client.survivor_pids == ()
 
 
 def test_agent_activity_watch_fires_on_silence_and_rearms() -> None:

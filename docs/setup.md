@@ -17,7 +17,7 @@ labeled `carter-omp` gets triaged, fixed, and PR'd with zero manual code.
 | Corepack + Yarn | Yarn 4.9.2 (pinned in `web/package.json`) | `yarn --version` |
 | Docker | any recent | `docker --version` |
 | gh CLI | any recent, authed as you | `gh auth status` |
-| OMP binary | 18.2.11 (pinned; Docker installs it, local dev needs it on PATH) | `omp --version` |
+| OMP binary | 19.7.0 (pinned; Docker installs it, local dev needs it on PATH) | `omp --version` |
 | A public HTTPS host | for the webhook (Tailscale/VPS/tunnel all fine) | — |
 
 ## 1. Clone and install

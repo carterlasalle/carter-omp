@@ -12,16 +12,27 @@ import textwrap
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from omp_rpc import (
     AgentEndEvent,
+    AskAnswer,
     HostTool,
     HostToolCompletedEvent,
+    AvailableCommandsUpdateEvent,
+    GoalResult,
+    HandoffResult,
+    LivePhaseEvent,
+    OpenSessionResult,
+    PromptResultEvent,
+    QueueUpdateEvent,
     RpcClient,
     RpcCommandError,
     RpcConcurrencyError,
     RpcError,
+    RpcTimeoutError,
+    SubagentLifecycleEvent,
     host_tool,
 )
 
@@ -34,9 +45,18 @@ from omp_rpc.client import (
 
 FAKE_SERVER = textwrap.dedent(
     """
+    import builtins
     import json
     import sys
+    import threading
     import time
+
+    # Background-job completions print from a timer thread; keep frames whole.
+    print_lock = threading.Lock()
+
+    def print(*args, **kwargs):
+        with print_lock:
+            builtins.print(*args, **kwargs)
 
     def usage():
         return {
@@ -88,6 +108,49 @@ FAKE_SERVER = textwrap.dedent(
     registered_host_tools = []
     host_event_tool_call_id = "toolu_host_1"
     host_event_tool_name = "echo_host"
+    pending_prompt_id = None
+    event_filter = None
+    message_counter = 0
+    pending_async_work = False
+
+    def emit_event(payload):
+        if event_filter is None or payload["type"] in event_filter:
+            print(json.dumps(payload), flush=True)
+
+    def emit_prompt_result(request_id, status="completed", agent_invoked=True, session_settled=True):
+        print(
+            json.dumps(
+                {
+                    "type": "prompt_result",
+                    "id": request_id,
+                    "agentInvoked": agent_invoked,
+                    "status": status,
+                    "sessionSettled": session_settled,
+                }
+            ),
+            flush=True,
+        )
+
+    def finish_background_job():
+        # The async job result wakes the session for a follow-up run, then it settles.
+        global pending_async_work
+        print(json.dumps({"type": "agent_start"}), flush=True)
+        print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+        pending_async_work = False
+        print(json.dumps({"type": "session_settled"}), flush=True)
+
+    def settle_pending_prompt(background_job=False):
+        global pending_prompt_id, pending_async_work
+        if pending_prompt_id is None:
+            return
+        if background_job:
+            pending_async_work = True
+            emit_prompt_result(pending_prompt_id, session_settled=False)
+            threading.Timer(0.4, finish_background_job).start()
+        else:
+            emit_prompt_result(pending_prompt_id)
+            print(json.dumps({"type": "session_settled"}), flush=True)
+        pending_prompt_id = None
 
     def current_state():
         return {
@@ -95,6 +158,8 @@ FAKE_SERVER = textwrap.dedent(
             "thinkingLevel": thinking_level,
             "isStreaming": False,
             "isCompacting": False,
+            "hasPendingAsyncWork": pending_async_work,
+            "isSettled": not pending_async_work,
             "steeringMode": steering_mode,
             "followUpMode": follow_up_mode,
             "interruptMode": interrupt_mode,
@@ -105,8 +170,10 @@ FAKE_SERVER = textwrap.dedent(
             "tokensPerSecond": 7.25,
             "autoCompactionEnabled": auto_compaction_enabled,
             "messageCount": len(messages),
-            "queuedMessageCount": 0,
+            "queuedMessageCount": sum(len(items) for items in queued_messages.values()),
+            "queuedMessages": {"steering": queued_messages["steering"], "followUp": queued_messages["followUp"]},
             "todoPhases": todo_phases,
+            "goal": goal_state,
             "dumpTools": [{"name": "read", "description": "Read files", "parameters": {"type": "object"}}] + registered_host_tools,
         }
 
@@ -116,25 +183,25 @@ FAKE_SERVER = textwrap.dedent(
         include_extra_events: bool = False,
         compact_terminal: bool = False,
     ):
-        global last_assistant_text, messages
-        print(json.dumps({"type": "agent_start"}), flush=True)
-        print(json.dumps({"type": "turn_start"}), flush=True)
+        global last_assistant_text, messages, message_counter
+        message_counter += 1
+        message_id = f"msg-{message_counter}"
+        emit_event({"type": "agent_start"})
+        emit_event({"type": "turn_start"})
         partial = assistant_message("")
-        print(json.dumps({"type": "message_start", "message": partial}), flush=True)
-        print(
-            json.dumps(
-                {
-                    "type": "message_update",
-                    "message": partial,
-                    "assistantMessageEvent": {
-                        "type": "text_delta",
-                        "contentIndex": 0,
-                        "delta": text,
-                        "partial": partial,
-                    },
-                }
-            ),
-            flush=True,
+        emit_event({"type": "message_start", "message": partial, "messageId": message_id})
+        emit_event(
+            {
+                "type": "message_update",
+                "message": partial,
+                "messageId": message_id,
+                "assistantMessageEvent": {
+                    "type": "text_delta",
+                    "contentIndex": 0,
+                    "delta": text,
+                    "partial": partial,
+                },
+            }
         )
 
         if delay:
@@ -225,8 +292,8 @@ FAKE_SERVER = textwrap.dedent(
             print(json.dumps({"type": "todo_auto_clear"}), flush=True)
 
         assistant = assistant_message(text)
-        print(json.dumps({"type": "message_end", "message": assistant}), flush=True)
-        print(json.dumps({"type": "turn_end", "message": assistant, "toolResults": []}), flush=True)
+        emit_event({"type": "message_end", "message": assistant, "messageId": message_id})
+        emit_event({"type": "turn_end", "message": assistant, "toolResults": []})
         if compact_terminal:
             terminal = assistant_message("terminal")
             print(
@@ -242,7 +309,7 @@ FAKE_SERVER = textwrap.dedent(
             last_assistant_text = "terminal"
             messages = [assistant, terminal]
         else:
-            print(json.dumps({"type": "agent_end", "messages": [assistant]}), flush=True)
+            emit_event({"type": "agent_end", "messages": [assistant]})
             last_assistant_text = text
             messages = [assistant]
 
@@ -257,6 +324,7 @@ FAKE_SERVER = textwrap.dedent(
     print(json.dumps({"type": "ready"}), flush=True)
     todo_phases = []
     messages = []
+    queued_messages = {"steering": [], "followUp": []}
     branch_messages = [{"entryId": "entry-1", "text": "branch message"}]
     model_provider = "anthropic"
     model_id = "claude-sonnet-4-5"
@@ -268,6 +336,8 @@ FAKE_SERVER = textwrap.dedent(
     auto_retry_enabled = True
     session_name = "Scratchpad"
     last_assistant_text = None
+    last_ui_response = None
+    goal_state = None
 
     for raw_line in sys.stdin:
         raw_line = raw_line.strip()
@@ -279,7 +349,9 @@ FAKE_SERVER = textwrap.dedent(
         request_id = command.get("id")
 
         if command_type == "extension_ui_response":
+            last_ui_response = command
             emit_prompt_turn("ui acknowledged")
+            settle_pending_prompt()
             continue
 
         if command_type == "get_state":
@@ -303,6 +375,8 @@ FAKE_SERVER = textwrap.dedent(
             model_provider = command["provider"]
             model_id = command["modelId"]
             respond(request_id, "set_model", model_info(model_id, model_provider))
+        elif command_type == "cycle_model" and model_id == "solo":
+            print(json.dumps({"id": request_id, "type": "response", "command": "cycle_model", "success": True, "data": None}), flush=True)
         elif command_type == "cycle_model":
             model_id = "claude-sonnet-4-6" if model_id == "claude-sonnet-4-5" else "claude-sonnet-4-5"
             respond(request_id, "cycle_model", {"model": model_info(model_id, model_provider), "thinkingLevel": thinking_level, "isScoped": False})
@@ -359,6 +433,10 @@ FAKE_SERVER = textwrap.dedent(
         elif command_type == "set_auto_retry":
             auto_retry_enabled = command["enabled"]
             respond(request_id, "set_auto_retry", {})
+        elif command_type == "set_cache_warming":
+            # "streaming" answers with a mode outside the protocol to exercise response validation.
+            effective = "always" if command["mode"] == "streaming" else command["mode"]
+            respond(request_id, "set_cache_warming", {"mode": effective})
         elif command_type == "abort_retry":
             respond(request_id, "abort_retry", {})
         elif command_type == "bash":
@@ -399,11 +477,38 @@ FAKE_SERVER = textwrap.dedent(
             respond(request_id, "export_html", {"path": command.get("outputPath") or "/tmp/session.html"})
         elif command_type == "new_session":
             respond(request_id, "new_session", {"cancelled": False})
-        elif command_type == "switch_session":
-            respond(request_id, "switch_session", {"cancelled": False})
+        elif command_type in {"open_session", "switch_session"}:
+            session_path = command["sessionDir" if command_type == "open_session" else "sessionPath"]
+            if session_path.startswith("/tmp/unavailable") and "provider" not in command:
+                respond(
+                    request_id, command_type, success=False,
+                    error="Could not restore model local/missing-model",
+                )
+                continue
+            if "provider" in command:
+                model_provider = command["provider"]
+                model_id = command["modelId"]
+            if command_type == "switch_session":
+                respond(request_id, command_type, {"cancelled": False})
+            else:
+                respond(
+                    request_id, command_type,
+                    {
+                        "cancelled": False,
+                        "resumed": True,
+                        "sessionId": "resumed-session",
+                        "sessionFile": f"{session_path}/resumed.jsonl",
+                    },
+                )
+        elif command_type == "set_event_filter":
+            event_filter = command["events"]
+            respond(request_id, "set_event_filter", {"events": event_filter})
         elif command_type == "branch":
             branch_messages = [{"entryId": command["entryId"], "text": "branch message"}]
             respond(request_id, "branch", {"text": "branch created", "cancelled": False})
+        elif command_type == "fork":
+            # Report whether entryId reached the wire; a whole-session fork must omit it.
+            respond(request_id, "fork", {"cancelled": "entryId" not in command})
         elif command_type == "get_branch_messages":
             respond(request_id, "get_branch_messages", {"messages": branch_messages})
         elif command_type == "get_last_assistant_text":
@@ -411,17 +516,100 @@ FAKE_SERVER = textwrap.dedent(
         elif command_type == "set_session_name":
             session_name = command["name"]
             respond(request_id, "set_session_name", {})
-        elif command_type in {"steer", "follow_up", "abort"}:
+        elif command_type in {"steer", "follow_up"}:
+            queue_name = "steering" if command_type == "steer" else "followUp"
+            queued_messages[queue_name].append(command["message"])
             respond(request_id, command_type, {})
+            print(json.dumps({"type": "queue_update", "steering": queued_messages["steering"], "followUp": queued_messages["followUp"]}), flush=True)
+        elif command_type == "remove_queued_message":
+            items = queued_messages.get(command.get("queue"))
+            if items is None:
+                respond(request_id, command_type, success=False, error="invalid queue")
+                continue
+            removed = command["message"] in items
+            if removed:
+                items.remove(command["message"])
+            respond(request_id, command_type, {"removed": removed})
+            if removed:
+                print(json.dumps({"type": "queue_update", "steering": queued_messages["steering"], "followUp": queued_messages["followUp"]}), flush=True)
+        elif command_type == "promote_queued_message":
+            promoted = command["message"] in queued_messages["followUp"]
+            if promoted:
+                queued_messages["followUp"].remove(command["message"])
+                queued_messages["steering"].append(command["message"])
+            respond(request_id, command_type, {"promoted": promoted})
+            if promoted:
+                print(json.dumps({"type": "queue_update", "steering": queued_messages["steering"], "followUp": queued_messages["followUp"]}), flush=True)
+        elif command_type == "abort":
+            respond(request_id, command_type, {})
+        elif command_type == "debug_last_ui_response":
+            respond(request_id, command_type, last_ui_response)
+        elif command_type == "goal":
+            if command["op"] == "create":
+                goal_state = {
+                    "enabled": True,
+                    "mode": "active",
+                    "goal": {
+                        "id": "goal-1",
+                        "objective": command["objective"],
+                        "status": "active",
+                        "tokenBudget": command.get("token_budget"),
+                        "tokensUsed": 0,
+                        "timeUsedSeconds": 0,
+                        "createdAt": 1,
+                        "updatedAt": 1,
+                    },
+                }
+            respond(request_id, "goal", {"goal": goal_state["goal"] if goal_state else None, "state": goal_state})
+        elif command_type == "handoff":
+            data = None if command.get("customInstructions") == "decline" else {}
+            print(json.dumps({"id": request_id, "type": "response", "command": "handoff", "success": True, "data": data}), flush=True)
+        elif command_type in {"predict_word", "slow_command"}:
+            time.sleep(0.6)
+            respond(request_id, command_type, {"suffix": "ld"})
         elif command_type in {"prompt", "abort_and_prompt"}:
-            respond(request_id, command_type, {})
             message = command["message"]
+            if message == "/local":
+                respond(request_id, command_type, {"agentInvoked": False})
+                continue
+            respond(request_id, command_type, {})
+            pending_prompt_id = request_id
+            if message == "after stale run":
+                # A terminal agent_end and prompt_result left over from an
+                # earlier prompt arrive after this prompt was accepted.
+                stale = assistant_message("stale")
+                print(json.dumps({"type": "agent_end", "messages": [stale]}), flush=True)
+                emit_prompt_result("req_earlier")
+                time.sleep(0.1)
             if message == "needs ui":
                 print(json.dumps({"type": "extension_ui_request", "id": "ui-1", "method": "input", "title": "Need input", "placeholder": "value"}), flush=True)
                 continue
             if message == "needs confirm":
                 print(json.dumps({"type": "extension_ui_request", "id": "ui-2", "method": "confirm", "title": "Confirm", "message": "Continue?"}), flush=True)
                 continue
+            if message == "needs ask":
+                print(
+                    json.dumps(
+                        {
+                            "type": "extension_ui_request",
+                            "id": "ui-ask",
+                            "method": "ask",
+                            "questions": [
+                                {"id": "db", "question": "Which database?", "options": [{"label": "Postgres"}, {"label": "SQLite"}], "recommended": 1},
+                                {"id": "features", "question": "Which features?", "options": [{"label": "Auth"}, {"label": "Search"}], "multi": True},
+                            ],
+                        }
+                    ),
+                    flush=True,
+                )
+                continue
+            if message == "needs form":
+                print(json.dumps({"type": "extension_ui_request", "id": "ui-form", "method": "form", "html": "<form></form>"}), flush=True)
+                continue
+            if message == "side frames":
+                print(json.dumps({"type": "available_commands_update", "commands": [{"name": "plan", "source": "builtin"}]}), flush=True)
+                print(json.dumps({"type": "subagent_lifecycle", "payload": {"id": "Worker", "agent": "task", "agentSource": "bundled", "status": "started", "index": 0}}), flush=True)
+                print(json.dumps({"type": "live_phase", "phase": "listening"}), flush=True)
             if message == "needs cancel":
                 print(json.dumps({"type": "extension_ui_request", "id": "ui-3", "method": "editor", "title": "Edit", "placeholder": "value"}), flush=True)
                 continue
@@ -442,17 +630,17 @@ FAKE_SERVER = textwrap.dedent(
                     flush=True,
                 )
                 continue
-            if message == "needs xd host tool":
+            if message == "needs bash tool command":
                 print(json.dumps({"type": "agent_start"}), flush=True)
-                host_event_tool_call_id = "toolu_write_1"
-                host_event_tool_name = "write"
+                host_event_tool_call_id = "toolu_bash_1"
+                host_event_tool_name = "bash"
                 print(
                     json.dumps(
                         {
                             "type": "tool_execution_start",
-                            "toolCallId": "toolu_write_1",
-                            "toolName": "write",
-                            "args": {"path": "xd://echo_host", "content": '{"message": "hello"}'},
+                            "toolCallId": "toolu_bash_1",
+                            "toolName": "bash",
+                            "args": {"command": "echo_host hello"},
                         }
                     ),
                     flush=True,
@@ -462,7 +650,7 @@ FAKE_SERVER = textwrap.dedent(
                         {
                             "type": "host_tool_call",
                             "id": "host-call-2",
-                            "toolCallId": "toolu_write_1",
+                            "toolCallId": "toolu_bash_1",
                             "toolName": "echo_host",
                             "arguments": {"message": "hello"},
                         }
@@ -510,6 +698,7 @@ FAKE_SERVER = textwrap.dedent(
                 include_extra_events=message == "all events",
                 compact_terminal=message == "compacted turn",
             )
+            settle_pending_prompt(background_job=message == "background job")
         elif command_type == "host_tool_update":
             print(
                 json.dumps(
@@ -537,6 +726,7 @@ FAKE_SERVER = textwrap.dedent(
                 flush=True,
             )
             print(json.dumps({"type": "agent_end", "messages": []}), flush=True)
+            settle_pending_prompt()
         else:
             respond(request_id, command_type, success=False, error=f"unsupported: {command_type}")
     """
@@ -786,6 +976,19 @@ LATE_PROMPT_FAILURE_SERVER = textwrap.dedent(
                 ),
                 flush=True,
             )
+            print(
+                json.dumps(
+                    {
+                        "type": "prompt_result",
+                        "id": request_id,
+                        "agentInvoked": False,
+                        "sessionSettled": True,
+                        "status": "error",
+                        "error": {"message": "late failure", "retryable": False},
+                    }
+                ),
+                flush=True,
+            )
         else:
             print(
                 json.dumps(
@@ -887,6 +1090,18 @@ FORWARD_COMPAT_SERVER = textwrap.dedent(
                 flush=True,
             )
             time.sleep(2)
+            print(
+                json.dumps(
+                    {
+                        "type": "prompt_result",
+                        "id": command.get("id"),
+                        "agentInvoked": True,
+                        "sessionSettled": True,
+                        "status": "completed",
+                    }
+                ),
+                flush=True,
+            )
             continue
         print(
             json.dumps(
@@ -911,18 +1126,277 @@ FORWARD_COMPAT_SERVER = textwrap.dedent(
             ),
             flush=True,
         )
+        print(
+            json.dumps(
+                {
+                    "type": "prompt_result",
+                    "id": command.get("id"),
+                    "agentInvoked": True,
+                    "sessionSettled": True,
+                    "status": "completed",
+                }
+            ),
+            flush=True,
+        )
     """
 )
 
 
 class RpcClientTests(unittest.TestCase):
     def make_client(self, server: str = FAKE_SERVER, **kwargs: object) -> RpcClient:
-        return RpcClient(
-            command=[sys.executable, "-u", "-c", server],
-            startup_timeout=2.0,
-            request_timeout=2.0,
+        options: dict[str, object] = {
+            "startup_timeout": 2.0,
+            "request_timeout": 2.0,
             **kwargs,
+        }
+        return RpcClient(command=[sys.executable, "-u", "-c", server], **options)
+
+    def test_ask_answers_reach_the_wire_in_question_order(self) -> None:
+        with self.make_client() as client:
+            client.prompt("needs ask")
+            request = client.next_ui_request(timeout=2.0)
+            self.assertTrue(request.requires_response())
+            questions = request.questions or ()
+            client.send_ui_answers(
+                request.id,
+                [
+                    AskAnswer(id=questions[0].id, selected_options=(), custom_input="DuckDB"),
+                    AskAnswer(id=questions[1].id, selected_options=("Auth", "Search")),
+                ],
+            )
+            client.wait_for_idle(timeout=2.0)
+            self.assertEqual(
+                client.request_raw("debug_last_ui_response"),
+                {
+                    "type": "extension_ui_response",
+                    "id": "ui-ask",
+                    "answers": [
+                        {"id": "db", "selectedOptions": [], "customInput": "DuckDB"},
+                        {"id": "features", "selectedOptions": ["Auth", "Search"]},
+                    ],
+                },
+            )
+
+    def test_headless_ui_cancels_ask_so_the_prompt_completes(self) -> None:
+        with self.make_client() as client:
+            client.install_headless_ui()
+            turn = client.prompt_and_wait("needs ask", timeout=2.0)
+            self.assertEqual(turn.assistant_text, "ui acknowledged")
+            self.assertEqual(
+                client.request_raw("debug_last_ui_response"),
+                {"type": "extension_ui_response", "id": "ui-ask", "cancelled": True},
+            )
+
+    def test_form_data_reaches_the_wire_as_json_values(self) -> None:
+        with self.make_client() as client:
+            client.prompt("needs form")
+            request = client.next_ui_request(timeout=2.0)
+            self.assertTrue(request.requires_response())
+            client.send_ui_data(request.id, {"target": "prod", "checks": ("lint", "smoke"), "replicas": 3})
+            client.wait_for_idle(timeout=2.0)
+            self.assertEqual(
+                client.request_raw("debug_last_ui_response"),
+                {
+                    "type": "extension_ui_response",
+                    "id": "ui-form",
+                    "data": {"target": "prod", "checks": ["lint", "smoke"], "replicas": 3},
+                },
+            )
+
+    def test_form_data_sends_booleans_as_booleans(self) -> None:
+        with self.make_client() as client:
+            client.send_ui_data("ui-form", {"agree": True, "reject": False})
+            client.wait_for_idle(timeout=2.0)
+            response = client.request_raw("debug_last_ui_response")
+            self.assertEqual(
+                response,
+                {
+                    "type": "extension_ui_response",
+                    "id": "ui-form",
+                    "data": {"agree": True, "reject": False},
+                },
+            )
+            self.assertIs(response["data"]["agree"], True)
+            self.assertIs(response["data"]["reject"], False)
+
+    def test_form_data_rejects_non_finite_numbers_before_sending(self) -> None:
+        with self.make_client() as client:
+            with self.assertRaises(ValueError):
+                client.send_ui_data("ui-form", {"replicas": float("nan")})
+
+    def test_form_data_rejects_non_string_list_members_before_sending(self) -> None:
+        with self.make_client() as client:
+            with self.assertRaises(TypeError):
+                client.send_ui_data("ui-form", {"checks": ["lint", float("nan")]})
+
+    def test_form_data_rejects_values_that_are_not_string_sequences(self) -> None:
+        with self.make_client() as client:
+            for value in (None, {"lint": True}, {"lint"}):
+                with self.subTest(value=value), self.assertRaises(TypeError):
+                    client.send_ui_data("ui-form", {"checks": value})
+
+    def test_headless_ui_cancels_form_so_the_prompt_completes(self) -> None:
+        with self.make_client() as client:
+            client.install_headless_ui()
+            turn = client.prompt_and_wait("needs form", timeout=2.0)
+            self.assertEqual(turn.assistant_text, "ui acknowledged")
+            self.assertEqual(
+                client.request_raw("debug_last_ui_response"),
+                {"type": "extension_ui_response", "id": "ui-form", "cancelled": True},
+            )
+
+    def test_null_command_data_is_distinct_from_an_empty_result(self) -> None:
+        with self.make_client() as client:
+            self.assertIsNone(client.handoff("decline"))
+            self.assertEqual(client.handoff(), HandoffResult(saved_path=None))
+            self.assertIsNotNone(client.cycle_model())
+            client.set_model("anthropic", "solo")
+            # Regression: a null cycle_model result used to raise instead of returning None.
+            self.assertIsNone(client.cycle_model())
+
+    def test_non_session_frames_reach_their_listeners_but_not_the_event_history(
+        self,
+    ) -> None:
+        commands: list[AvailableCommandsUpdateEvent] = []
+        lifecycle: list[SubagentLifecycleEvent] = []
+        live: list[LivePhaseEvent] = []
+        with self.make_client() as client:
+            client.on_available_commands_update(commands.append)
+            client.on_subagent_lifecycle(lifecycle.append)
+            client.on_live_phase(live.append)
+            turn = client.prompt_and_wait("side frames", timeout=2.0)
+
+        self.assertEqual([command.name for command in commands[0].commands], ["plan"])
+        self.assertEqual(
+            [(event.payload.id, event.payload.status) for event in lifecycle],
+            [("Worker", "started")],
         )
+        self.assertEqual(live, [LivePhaseEvent(phase="listening")])
+        self.assertEqual(turn.assistant_text, "pong")
+        self.assertFalse(
+            {"available_commands_update", "subagent_lifecycle", "live_phase"}
+            & {event.type for event in turn.events}
+        )
+
+    def test_set_todos_rejects_unknown_status(self) -> None:
+        with self.make_client() as client:
+            with self.assertRaises(RpcError):
+                client.set_todos([{"content": "Ship", "status": "blocked"}])
+
+    def test_predict_word_outlasts_request_timeout(self) -> None:
+        with self.make_client(request_timeout=0.3) as client:
+            self.assertEqual(client.predict_word("hello wor", 9), "ld")
+            with self.assertRaises(RpcTimeoutError):
+                client.request_raw("slow_command")
+
+    def test_goal_create_sends_snake_case_budget_and_updates_state(self) -> None:
+        with self.make_client() as client:
+            self.assertEqual(client.goal("get"), GoalResult(goal=None, state=None))
+            result = client.goal("create", objective="Ship the parser", token_budget=5000)
+            state = client.get_state()
+
+        assert result.goal is not None
+        self.assertEqual(
+            (result.goal.objective, result.goal.status, result.goal.token_budget),
+            ("Ship the parser", "active", 5000),
+        )
+        self.assertEqual(state.goal, result.state)
+
+    def test_remove_queued_message_preserves_queue_and_duplicate_identity(self) -> None:
+        with self.make_client() as client:
+            client.steer("same")
+            client.steer("same")
+            client.follow_up("same")
+            client.follow_up("keep")
+            self.assertIs(client.remove_queued_message("same", "steering").removed, True)
+            self.assertEqual(client.get_state().queued_message_count, 3)
+            self.assertIs(client.remove_queued_message("same", "steering").removed, True)
+            self.assertIs(client.remove_queued_message("same", "steering").removed, False)
+            self.assertEqual(client.get_state().queued_message_count, 2)
+            self.assertIs(client.remove_queued_message("same", "followUp").removed, True)
+            self.assertIs(client.remove_queued_message("missing", "followUp").removed, False)
+            self.assertEqual(client.get_state().queued_message_count, 1)
+            self.assertIs(client.remove_queued_message("keep", "followUp").removed, True)
+
+    def test_queue_update_event_matches_get_state_and_removal_invariant(self) -> None:
+        updates: list[QueueUpdateEvent] = []
+        with self.make_client() as client:
+            client.on_queue_update(lambda event: updates.append(event))
+
+            client.follow_up("first")
+            client.follow_up("second")
+            # The server writes each queue_update after the command's response, and
+            # the reader thread dispatches frames in order: the get_state round trip
+            # guarantees both updates have reached the listener before asserting.
+            state = client.get_state()
+            self.assertEqual([event.follow_up for event in updates], [("first",), ("first", "second")])
+            self.assertEqual(updates[-1].steering, ())
+            self.assertEqual(state.queued_messages.follow_up, updates[-1].follow_up)
+            self.assertEqual(state.queued_messages.steering, updates[-1].steering)
+
+            # Snapshot-string-removal invariant: every chip string in a snapshot,
+            # passed back verbatim to remove_queued_message with its queue,
+            # removes that message.
+            for text in state.queued_messages.follow_up:
+                self.assertIs(client.remove_queued_message(text, "followUp").removed, True)
+
+            self.assertEqual(client.get_state().queued_messages.follow_up, ())
+            self.assertEqual(updates[-1].follow_up, ())
+
+    def test_remove_queued_message_propagates_unsupported_command(self) -> None:
+        server = FAKE_SERVER.replace(
+            'elif command_type == "remove_queued_message":',
+            'elif command_type == "unavailable_remove_queued_message":',
+        )
+        with self.make_client(server) as client:
+            client.steer("keep")
+            with self.assertRaises(RpcCommandError) as ctx:
+                client.remove_queued_message("keep", "steering")
+            self.assertEqual(ctx.exception.command, "remove_queued_message")
+            self.assertEqual(client.get_state().queued_message_count, 1)
+
+    def test_remove_queued_message_rejects_missing_result(self) -> None:
+        server = FAKE_SERVER.replace('{"removed": removed}', '{}')
+        with self.make_client(server) as client:
+            with self.assertRaises(ValueError):
+                client.remove_queued_message("missing", "steering")
+
+    def test_remove_queued_message_rejects_nonboolean_result(self) -> None:
+        server = FAKE_SERVER.replace('{"removed": removed}', '{"removed": "false"}')
+        with self.make_client(server) as client:
+            with self.assertRaises(ValueError):
+                client.remove_queued_message("missing", "steering")
+
+    def test_promote_queued_message_moves_one_follow_up_into_steering(self) -> None:
+        with self.make_client() as client:
+            client.follow_up("same")
+            client.follow_up("same")
+            self.assertIs(client.promote_queued_message("same").promoted, True)
+            self.assertIs(client.remove_queued_message("same", "steering").removed, True)
+            self.assertIs(client.promote_queued_message("same").promoted, True)
+            self.assertIs(client.promote_queued_message("same").promoted, False)
+            self.assertIs(client.promote_queued_message("missing").promoted, False)
+            self.assertEqual(client.get_state().queued_message_count, 1)
+
+    def test_promote_queued_message_propagates_unsupported_command(self) -> None:
+        server = FAKE_SERVER.replace(
+            'elif command_type == "promote_queued_message":',
+            'elif command_type == "unavailable_promote_queued_message":',
+        )
+        with self.make_client(server) as client:
+            client.follow_up("keep")
+            with self.assertRaises(RpcCommandError) as ctx:
+                client.promote_queued_message("keep")
+            self.assertEqual(ctx.exception.command, "promote_queued_message")
+            self.assertEqual(client.get_state().queued_message_count, 1)
+
+    def test_promote_queued_message_rejects_missing_or_nonboolean_result(self) -> None:
+        for payload in ("{}", '{"promoted": "false"}'):
+            with self.subTest(payload=payload):
+                server = FAKE_SERVER.replace('{"promoted": promoted}', payload)
+                with self.make_client(server) as client:
+                    with self.assertRaises(ValueError):
+                        client.promote_queued_message("missing")
 
     def test_protocol_v2_decoder_accepts_exact_logical_boundary(self) -> None:
         frame = {
@@ -964,10 +1438,12 @@ class RpcClientTests(unittest.TestCase):
             thinking="high",
             append_system_prompt="extra instructions",
             provider_session_id="provider-session-1",
+            session_id="019ea530-0000-7000-8000-000000000000",
             tools=("read", "edit", "write"),
             no_session=True,
             no_skills=True,
             no_rules=True,
+            no_ui=True,
             extra_args=("--foo", "bar"),
         )
 
@@ -985,12 +1461,15 @@ class RpcClientTests(unittest.TestCase):
                 "extra instructions",
                 "--provider-session-id",
                 "provider-session-1",
+                "--session-id",
+                "019ea530-0000-7000-8000-000000000000",
                 "--tools",
                 "read,edit,write",
                 "--no-session",
                 "--no-skills",
                 "--no-rules",
                 "--no-title",
+                "--no-ui",
                 "--foo",
                 "bar",
             ),
@@ -1023,6 +1502,124 @@ class RpcClientTests(unittest.TestCase):
             turn = client.prompt_and_wait("say hello", timeout=2.0)
             self.assertEqual(turn.require_assistant_text(), "pong")
             self.assertGreaterEqual(len(turn.events), 3)
+
+    def test_prompt_and_wait_ignores_stale_run_until_own_prompt_result(self) -> None:
+        results: list[PromptResultEvent] = []
+
+        with self.make_client() as client:
+            client.on_prompt_result(results.append)
+            turn = client.prompt_and_wait("after stale run", timeout=2.0)
+
+        self.assertEqual(turn.require_assistant_text(), "pong")
+        assert turn.result is not None
+        self.assertEqual(turn.result.status, "completed")
+        self.assertTrue(turn.result.agent_invoked)
+        self.assertNotEqual(turn.result.id, "req_earlier")
+        self.assertEqual([result.id for result in results], ["req_earlier", turn.result.id])
+
+    def test_prompt_and_wait_returns_immediately_for_local_prompt(self) -> None:
+        with self.make_client() as client:
+            turn = client.prompt_and_wait("/local", timeout=2.0)
+            client.wait_for_idle(timeout=0.5)
+
+        self.assertIsNone(turn.result)
+        self.assertEqual(turn.events, ())
+
+    def test_wait_for_idle_returns_after_prompt_result_with_prompt_id(self) -> None:
+        results: list[PromptResultEvent] = []
+
+        with self.make_client() as client:
+            client.on_prompt_result(results.append)
+            request_id = client.prompt("slow")
+            client.wait_for_idle(timeout=2.0)
+
+            self.assertEqual([result.id for result in results], [request_id])
+
+    def test_event_filter_does_not_block_prompt_completion(self) -> None:
+        with self.make_client() as client:
+            self.assertEqual(client.set_event_filter(["message_end"]), ("message_end",))
+            turn = client.prompt_and_wait("say hello", timeout=2.0)
+            self.assertIsNone(client.set_event_filter(None))
+
+        self.assertEqual([event.type for event in turn.events], ["message_end"])
+        self.assertEqual(turn.require_assistant_text(), "pong")
+
+    def test_open_session_returns_typed_result(self) -> None:
+        with self.make_client() as client:
+            result = client.open_session(session_dir=Path("/tmp/host-key"))
+
+        self.assertEqual(
+            result,
+            OpenSessionResult(
+                cancelled=False,
+                resumed=True,
+                session_id="resumed-session",
+                session_file="/tmp/host-key/resumed.jsonl",
+            ),
+        )
+
+    def test_session_commands_preserve_restore_failure_and_bind_replacement_model(self) -> None:
+        for command in ("open_session", "switch_session"):
+            for code in (None, "model_unavailable"):
+                with self.subTest(command=command, code=code):
+                    server = FAKE_SERVER
+                    if code is not None:
+                        server = server.replace(
+                            'payload["error"] = error',
+                            f'payload["error"] = error; payload["code"] = {code!r}',
+                        )
+                    with self.make_client(server) as client:
+                        target = Path("/tmp/unavailable-session")
+                        before = client.get_state()
+                        with self.assertRaises(RpcCommandError) as ctx:
+                            if command == "open_session":
+                                client.open_session(session_dir=target)
+                            else:
+                                client.switch_session(session_path=target)
+                        self.assertEqual(ctx.exception.command, command)
+                        self.assertEqual(ctx.exception.error, "Could not restore model local/missing-model")
+                        self.assertEqual(ctx.exception.code, code)
+                        self.assertEqual(client.get_state(), before)
+
+                        result = (
+                            client.open_session(session_dir=target, provider="local", model_id="renamed-model")
+                            if command == "open_session"
+                            else client.switch_session(
+                                session_path=target, provider="local", model_id="renamed-model"
+                            )
+                        )
+                        self.assertFalse(result.cancelled)
+                        state = client.get_state()
+                        self.assertIsNotNone(state.model)
+                        assert state.model is not None
+                        self.assertEqual((state.model.provider, state.model.id), ("local", "renamed-model"))
+
+    def test_wait_for_settled_outlasts_prompt_yield_until_background_work_drains(
+        self,
+    ) -> None:
+        settled = threading.Event()
+
+        with self.make_client() as client:
+            client.on_session_settled(lambda _event: settled.set())
+            turn = client.prompt_and_wait("background job", timeout=2.0)
+
+            assert turn.result is not None
+            self.assertFalse(turn.result.session_settled)
+            state = client.get_state()
+            self.assertTrue(state.has_pending_async_work)
+            self.assertFalse(state.is_settled)
+
+            client.wait_for_settled(timeout=2.0)
+
+            self.assertTrue(client.get_state().is_settled)
+            self.assertTrue(settled.wait(1.0))
+
+    def test_wait_for_settled_returns_at_once_when_state_is_settled(self) -> None:
+        with self.make_client() as client:
+            started = time.monotonic()
+            client.wait_for_settled(timeout=1.0)
+
+        self.assertLess(time.monotonic() - started, 0.5)
 
     def test_prompt_and_wait_reconstructs_compacted_terminal_messages(self) -> None:
         with self.make_client() as client:
@@ -1076,16 +1673,17 @@ class RpcClientTests(unittest.TestCase):
             self.assertEqual(len(end_events), 1)
             self.assertEqual(end_events[0].result["content"][0]["text"], "host:hello")
 
-    def test_xd_dispatched_custom_tool_events_carry_host_tool_name(self) -> None:
-        """Events for an xd:// device dispatch are renamed to the executed host tool.
+    def test_tool_command_events_carry_host_tool_name(self) -> None:
+        """Events for a tool command run inside a `bash` call are renamed to the executed host tool.
 
-        With `tools.xdev` on, omp invokes a custom tool through `write
-        xd://<name>` and the wire events carry the transport tool (`write`).
-        Consumers must observe the host-tool name on update/end events
-        regardless of transport — roboomp's terminal-action detection
-        triple-posted PR reviews when end events only said `write`
-        (oh-my-pi#6696). `tool_execution_start` precedes the `host_tool_call`
-        frame on the wire and keeps the transport name.
+        With `tools.commands` on, omp mounts a custom tool as a command in the
+        embedded bash engine and the agent runs it inside a `bash` call, so the
+        wire events carry the transport tool (`bash`). Consumers must observe
+        the host-tool name on update/end events regardless of dispatch path —
+        roboomp's terminal-action detection triple-posted PR reviews when end
+        events only said `bash` (oh-my-pi#6696). `tool_execution_start`
+        precedes the `host_tool_call` frame on the wire and keeps the transport
+        name.
         """
 
         def echo_host(args: dict[str, str], context) -> str:
@@ -1107,7 +1705,7 @@ class RpcClientTests(unittest.TestCase):
                 ),
             )
         ) as client:
-            turn = client.prompt_and_wait("needs xd host tool", timeout=2.0)
+            turn = client.prompt_and_wait("needs bash tool command", timeout=2.0)
             start_names = [
                 event.tool_name
                 for event in turn.events
@@ -1124,12 +1722,12 @@ class RpcClientTests(unittest.TestCase):
                 if getattr(event, "type", None) == "tool_execution_end"
             ]
 
-            self.assertEqual(start_names, ["write"])
+            self.assertEqual(start_names, ["bash"])
             self.assertEqual(
                 [event.tool_name for event in update_events], ["echo_host"]
             )
             self.assertEqual([event.tool_name for event in end_events], ["echo_host"])
-            self.assertEqual(end_events[0].tool_call_id, "toolu_write_1")
+            self.assertEqual(end_events[0].tool_call_id, "toolu_bash_1")
             self.assertEqual(end_events[0].result["content"][0]["text"], "host:hello")
 
     def _echo_host_tool(self, execute) -> HostTool:
@@ -1272,6 +1870,9 @@ class RpcClientTests(unittest.TestCase):
             client.set_interrupt_mode("wait")
             client.set_auto_compaction(False)
             client.set_auto_retry(False)
+            self.assertEqual(client.set_cache_warming("off"), "off")
+            with self.assertRaisesRegex(ValueError, "set_cache_warming.mode"):
+                client.set_cache_warming("streaming")
             client.set_session_name("Renamed")
 
             state = client.get_state()
@@ -1292,7 +1893,7 @@ class RpcClientTests(unittest.TestCase):
             self.assertEqual(str(exported), "/tmp/custom.html")
 
             new_session = client.new_session()
-            switched = client.switch_session("/tmp/session.jsonl")
+            switched = client.switch_session(session_path="/tmp/session.jsonl")
             self.assertFalse(new_session.cancelled)
             self.assertFalse(switched.cancelled)
 
@@ -1300,6 +1901,10 @@ class RpcClientTests(unittest.TestCase):
             self.assertEqual(branch.text, "branch created")
             branch_messages = client.get_branch_messages()
             self.assertEqual(branch_messages[0].entry_id, "entry-9")
+
+            # The fake reports cancelled exactly when no entryId was sent.
+            self.assertFalse(client.fork("entry-9").cancelled)
+            self.assertTrue(client.fork().cancelled)
 
     def test_message_and_control_commands(self) -> None:
         with self.make_client() as client:
@@ -1609,9 +2214,9 @@ HANGING_SERVER = textwrap.dedent(
     import sys
 
     print(json.dumps({"type": "ready"}), flush=True)
-    # Read one line (the prompt) and acknowledge it, then never emit agent_end.
-    # The client's prompt_and_wait should sit in _wait_for_agent_end forever
-    # unless stop() unblocks it.
+    # Read one line (the prompt) and acknowledge it, then never emit its
+    # prompt_result. The client's prompt_and_wait should wait forever unless
+    # stop() unblocks it.
     line = sys.stdin.readline()
     if line:
         command = json.loads(line)
@@ -1633,76 +2238,12 @@ HANGING_SERVER = textwrap.dedent(
 )
 
 
-TORN_FRAME_SERVER = r'''
-import json
-import sys
-import time
-
-READY = {
-    "type": "ready",
-    "protocolVersion": 1,
-    "supportedProtocolVersions": [1, 2],
-    "maxFrameBytes": 1024 * 1024,
-    "maxReassembledFrameBytes": 64 * 1024 * 1024,
-}
-
-def emit(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-print(json.dumps(READY), flush=True)
-
-for raw_line in sys.stdin:
-    command = json.loads(raw_line)
-    kind = command["type"]
-    rid = command["id"]
-    if kind == "negotiate_protocol":
-        emit({"id": rid, "type": "response", "command": kind, "success": True,
-              "data": {"protocolVersion": 2}})
-        continue
-    if kind == "torn_response":
-        # A frame carrying a raw newline inside a string: what the stream looks
-        # like when a large streaming payload arrives split (the live failure).
-        pad = "a" + chr(10) + "b"
-        sys.stdout.write('{"id": "' + rid + '", "type": "response", "command": "torn_response",'
-                         ' "success": true, "data": {"pad": "' + pad)
-        sys.stdout.flush()
-        time.sleep(0.05)
-        sys.stdout.write('"}}\n')
-        sys.stdout.flush()
-        continue
-    emit({"id": rid, "type": "response", "command": kind, "success": True, "data": {}})
-'''
-
-
-class TornFrameTests(unittest.TestCase):
-    def test_torn_response_frame_is_reassembled(self) -> None:
-        """A response torn in transit must still answer its request.
-
-        Live runs died with "Unterminated string starting at ..." when a large
-        frame arrived split; the same tear on a *response* is worse — it kills
-        the reader while a caller waits. The frame below carries a raw newline
-        inside a string, which is exactly what split it in the field.
-        """
-        client = RpcClient(
-            command=[sys.executable, "-u", "-c", TORN_FRAME_SERVER],
-            startup_timeout=2.0,
-            request_timeout=2.0,
-        )
-        try:
-            client.start()
-            data = client._request("torn_response")
-            self.assertEqual(data, {"pad": "a\nb"})
-        finally:
-            client.stop()
-
-
 class StopUnblocksPromptAndWaitTests(unittest.TestCase):
-    """Regression: stop() must wake `_wait_for_agent_end` immediately.
+    """Regression: stop() must wake a blocked `prompt_and_wait` immediately.
 
     Previously, the stdout reader's "if not self._stopping:" guard caused
     `_mark_closed` to be skipped after stop(), so `_closed_error` stayed
-    `None` and `_wait_for_agent_end` blocked on its condition variable until
+    `None` and the waiter blocked on its condition variable until
     the prompt timeout. The fix sets `_closed_error` from `stop()` itself.
     """
 

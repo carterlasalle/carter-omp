@@ -238,14 +238,11 @@ def _write_as_slot(bindings: host_tools.ToolBindings, relative_path: str, conten
 
 def _prepare_shared_cargo_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     cargo_home = tmp_path / "shared-cache" / "cargo"
-    cargo_target = tmp_path / "shared-cache" / "cargo-target"
-    for path in (cargo_home, cargo_target):
-        path.mkdir(parents=True)
-        os.chown(path, 0, _SHARED_OMP_GID)
-        path.chmod(0o2770)
+    cargo_home.mkdir(parents=True)
+    os.chown(cargo_home, 0, _SHARED_OMP_GID)
+    cargo_home.chmod(0o2770)
     monkeypatch.setenv("CARGO_HOME", str(cargo_home))
-    monkeypatch.setenv("CARGO_TARGET_DIR", str(cargo_target))
-    return cargo_target
+    return cargo_home
 
 
 def test_slot_workspace_runs_bun_biome_cargo_and_git_after_root_reentry(
@@ -256,7 +253,7 @@ def test_slot_workspace_runs_bun_biome_cargo_and_git_after_root_reentry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_linux_root_toolchain()
-    cargo_target = _prepare_shared_cargo_cache(slot_tmp_path, monkeypatch)
+    _prepare_shared_cargo_cache(slot_tmp_path, monkeypatch)
     workspaces = slot_tmp_path / "workspaces"
 
     first = _ensure_workspace(workspaces, upstream_repo, number=101, slot_uid=_SLOT_ONE)
@@ -286,8 +283,9 @@ def test_slot_workspace_runs_bun_biome_cargo_and_git_after_root_reentry(
     assert bun_cache.is_dir()
     assert bun_cache.stat().st_uid == _SLOT_ONE
     assert stale_marker.stat().st_uid == _SLOT_ONE
+    cargo_target = workspace.root / "cargo-target"
     assert (cargo_target / "debug").is_dir()
-    assert (cargo_target / "debug").stat().st_gid == _SHARED_OMP_GID
+    assert (cargo_target / "debug").stat().st_uid == _SLOT_ONE
 
     _write_as_slot(bindings, "src/slot-generated.ts", "export const generatedBySlot = true;\n")
     _run_ok(bindings, ["git", "add", "src/slot-generated.ts", "Cargo.lock", "bun.lock"])

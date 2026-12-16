@@ -22,7 +22,8 @@ import shutil
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -593,7 +594,15 @@ def _drive_turn(
 
     def _run(prompt: str) -> Any:
         try:
-            return client.prompt_and_wait(prompt, timeout=_task_timeout(settings, task_kind))
+            turn = client.prompt_and_wait(prompt, timeout=_task_timeout(settings, task_kind))
+            result = getattr(turn, "result", None)
+            if result is not None and not result.session_settled:
+                # OMP 19.x yields while background work is pending (e.g. an
+                # auto-backgrounded cargo build) and resumes the session when
+                # the job result arrives. Wait for that follow-up run to drain
+                # before judging completion or sending a reminder.
+                client.wait_for_settled(timeout=_task_timeout(settings, task_kind))
+            return turn
         except (RpcError, RpcProcessExitError):
             # Did the agent intentionally pull the plug via `abort_task`?
             # If so, swallow — the abort path is a clean exit, not a
@@ -1142,6 +1151,33 @@ def _tool_result_text(result: Any) -> str:
     )
 
 
+# trace:v1 id=impl.worker-managed-rpc-client work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+@contextmanager
+def _managed_rpc_client(client: RpcClient) -> Generator[RpcClient, None, None]:
+    """Run `client` and reap any child `stop()` could not confirm dead.
+
+    `RpcClient.stop()` sends SIGTERM, waits only 1s for omp to exit, then
+    SIGKILLs and waits 1s. omp's graceful dispose can take several seconds
+    (e.g. flushing the session transcript), so `stop()` can return False and
+    retain the Popen in `_survivors`. Dropping the client then leaves the
+    exited child as `<defunct>` under the server because nobody waits on it.
+    Retry `reap()` (bounded) until it is gone and surface anything still left.
+    """
+    reap_timeout_seconds = 15.0
+    try:
+        with client:
+            yield client
+    finally:
+        deadline = time.monotonic() + reap_timeout_seconds
+        while not client.reap():
+            if time.monotonic() >= deadline:
+                pids = client.survivor_pids
+                if pids:
+                    log.warning("rpc child survived teardown", extra={"pids": list(pids)})
+                break
+            time.sleep(0.05)
+
+
 # trace:v1 id=impl.worker-rpc-blocking work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _run_rpc_blocking(
     inputs: TaskInputs,
@@ -1360,26 +1396,28 @@ def _run_rpc_blocking(
     stats = host_tools.RunStats(model=chosen_model, started_monotonic=time.monotonic(), run_id=run_id)
     object.__setattr__(bindings, "stats", stats)
 
-    with RpcClient(
-        executable=settings.omp_command,
-        cwd=bindings.workspace.repo_dir,
-        session_dir=bindings.workspace.session_dir,
-        env=rpc_env,
-        no_session=False,
-        no_title=True,
-        model=chosen_model,
-        provider=settings.provider,
-        thinking=chosen_thinking if chosen_thinking != "off" else None,
-        append_system_prompt=append_system_prompt,
-        tools=list(OMP_BUILTIN_TOOLS),
-        custom_tools=custom_tools,
-        request_timeout=settings.request_timeout_seconds,
-        startup_timeout=60.0,
-        max_event_history=settings.max_event_history,
-        extra_args=extra_args,
-        user=inputs.slot_uid,
-        group=inputs.slot_uid if inputs.slot_uid is not None else None,
-        extra_groups=["omp"] if inputs.slot_uid is not None else None,
+    with _managed_rpc_client(
+        RpcClient(
+            executable=settings.omp_command,
+            cwd=bindings.workspace.repo_dir,
+            session_dir=bindings.workspace.session_dir,
+            env=rpc_env,
+            no_session=False,
+            no_title=True,
+            model=chosen_model,
+            provider=settings.provider,
+            thinking=chosen_thinking if chosen_thinking != "off" else None,
+            append_system_prompt=append_system_prompt,
+            tools=list(OMP_BUILTIN_TOOLS),
+            custom_tools=custom_tools,
+            request_timeout=settings.request_timeout_seconds,
+            startup_timeout=60.0,
+            max_event_history=settings.max_event_history,
+            extra_args=extra_args,
+            user=inputs.slot_uid,
+            group=inputs.slot_uid if inputs.slot_uid is not None else None,
+            extra_groups=["omp"] if inputs.slot_uid is not None else None,
+        )
     ) as client:
         # Arm cancellation: from this point the API can kill the omp subprocess
         # out from under us, which makes `prompt_and_wait` raise an `RpcError`

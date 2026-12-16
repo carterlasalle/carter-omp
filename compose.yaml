@@ -150,10 +150,15 @@ services:
 
       # --- runtime tuning ---
       CARTER_OMP_MAX_CONCURRENCY: ${CARTER_OMP_MAX_CONCURRENCY:-8}
-      CARTER_OMP_TASK_TIMEOUT_SECONDS: ${CARTER_OMP_TASK_TIMEOUT_SECONDS:-2400}
+      CARTER_OMP_TASK_TIMEOUT_SECONDS: ${CARTER_OMP_TASK_TIMEOUT_SECONDS:-3600}
       CARTER_OMP_TASK_TIMEOUT_HARD_GRACE_SECONDS: ${CARTER_OMP_TASK_TIMEOUT_HARD_GRACE_SECONDS:-60}
       # Silence budget for one running turn (seconds; 0 disables the watch).
-      CARTER_OMP_TASK_STALL_SECONDS: ${CARTER_OMP_TASK_STALL_SECONDS:-900}
+      # Must cover an auto-backgrounded cargo build/test with no agent events;
+      # 15 minutes killed legitimate builds before they could finish.
+      CARTER_OMP_TASK_STALL_SECONDS: ${CARTER_OMP_TASK_STALL_SECONDS:-1800}
+      # Cap Cargo's own jobserver per run so concurrent Rust builds do not
+      # oversubscribe the host (8 workers with default 8 jobs hit load ~40).
+      CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
       # Redispatch of stranded runs: sweep interval (0 disables) and how many
       # times one issue may be re-queued before it is marked `abandoned`.
       CARTER_OMP_REDISPATCH_INTERVAL_SECONDS: ${CARTER_OMP_REDISPATCH_INTERVAL_SECONDS:-300}

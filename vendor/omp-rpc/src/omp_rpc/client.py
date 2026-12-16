@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import os
 import queue
 import signal
@@ -13,128 +14,57 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generic, Mapping, Sequence, TypeVar, cast
 
-from .host_tools import HostTool, HostToolContext
-from .host_uris import HostUri, HostUriContext, normalize_read_result
-from .protocol import (
-    AgentStartEvent,
+from ._wire import (
+    _TODO_STATUS_VALUES,
     AgentEndEvent,
     AgentMessage,
+    AgentStartEvent,
+    AskAnswer,
     AssistantMessage,
-    AutoCompactionEndEvent,
-    AutoCompactionStartEvent,
-    AutoRetryEndEvent,
-    AutoRetryStartEvent,
-    BashResult,
-    FastModeResult,
-    BranchMessage,
-    BranchResult,
-    CancellationResult,
-    CompactionResult,
-    ExtensionError,
     ExtensionUiRequest,
     ImageContent,
-    InterruptMode,
-    JsonObject,
-    JsonValue,
     MessageEndEvent,
-    MessagesPage,
-    MessageStartEvent,
-    MessageUpdateEvent,
-    ModelCycleResult,
-    ModelInfo,
+    PromptResultEvent,
     ReadyEvent,
-    RetryFallbackAppliedEvent,
-    RetryFallbackSucceededEvent,
     RpcAgentEvent,
     RpcNotification,
-    SessionState,
-    SessionStats,
-    SteeringMode,
+    SessionSettledEvent,
     StreamingBehavior,
     ThinkingLevel,
-    ThinkingLevelCycleResult,
     TodoItem,
     TodoPhase,
     TodoStatus,
-    TodoAutoClearEvent,
-    TodoReminderEvent,
-    ToolExecutionEndEvent,
-    ToolExecutionStartEvent,
-    ToolExecutionUpdateEvent,
-    TtsrTriggeredEvent,
-    TurnEndEvent,
-    TurnStartEvent,
-    UnknownNotification,
-    assistant_text,
-    parse_agent_messages,
-    parse_bash_result,
-    parse_fast_mode_result,
-    parse_branch_messages,
-    parse_branch_result,
-    parse_cancellation_result,
-    parse_compaction_result,
-    parse_model_cycle_result,
-    parse_model_info,
+    WireClient,
+    parse_agent_message,
     parse_notification,
-    parse_session_state,
-    parse_session_stats,
-    parse_thinking_level_cycle_result,
-    parse_todo_phases,
+    parse_todo_phase,
 )
+from ._wire_runtime import (
+    JsonObject,
+    JsonValue,
+    UnknownNotification,
+    array,
+    decode_str,
+    expect_object,
+    required,
+)
+from .host_tools import HostTool, HostToolContext
+from .host_uris import HostUri, HostUriContext, normalize_read_result
+from .protocol import assistant_text
 
 AgentEventListener = Callable[[RpcAgentEvent], None]
 NotificationListener = Callable[[RpcNotification], None]
 UiRequestListener = Callable[[ExtensionUiRequest], None]
-ExtensionErrorListener = Callable[[ExtensionError], None]
-ReadyListener = Callable[[ReadyEvent], None]
-UnknownNotificationListener = Callable[[UnknownNotification], None]
-AgentStartListener = Callable[[AgentStartEvent], None]
-AgentEndListener = Callable[[AgentEndEvent], None]
-TurnStartListener = Callable[[TurnStartEvent], None]
-TurnEndListener = Callable[[TurnEndEvent], None]
-MessageStartListener = Callable[[MessageStartEvent], None]
-MessageUpdateListener = Callable[[MessageUpdateEvent], None]
-MessageEndListener = Callable[[MessageEndEvent], None]
-ToolExecutionStartListener = Callable[[ToolExecutionStartEvent], None]
-ToolExecutionUpdateListener = Callable[[ToolExecutionUpdateEvent], None]
-ToolExecutionEndListener = Callable[[ToolExecutionEndEvent], None]
-AutoCompactionStartListener = Callable[[AutoCompactionStartEvent], None]
-AutoCompactionEndListener = Callable[[AutoCompactionEndEvent], None]
-AutoRetryStartListener = Callable[[AutoRetryStartEvent], None]
-AutoRetryEndListener = Callable[[AutoRetryEndEvent], None]
-RetryFallbackAppliedListener = Callable[[RetryFallbackAppliedEvent], None]
-RetryFallbackSucceededListener = Callable[[RetryFallbackSucceededEvent], None]
-TtsrTriggeredListener = Callable[[TtsrTriggeredEvent], None]
-TodoReminderListener = Callable[[TodoReminderEvent], None]
-TodoAutoClearListener = Callable[[TodoAutoClearEvent], None]
 ProtocolErrorListener = Callable[["RpcProtocolError"], None]
 ListenerErrorListener = Callable[["ListenerErrorEvent"], None]
 HostToolCompletedListener = Callable[["HostToolCompletedEvent"], None]
 TListener = TypeVar("TListener")
-TEventListener = TypeVar("TEventListener", bound=Callable[..., None])
 THistoryItem = TypeVar("THistoryItem")
 
 _ASYNC_COMMANDS = frozenset({"prompt", "abort_and_prompt"})
 _DEFAULT_ERROR_HISTORY_LIMIT = 128
-_TODO_STATUS_VALUES = frozenset({"pending", "in_progress", "completed", "abandoned"})
 _MAX_RPC_FRAME_BYTES = 1024 * 1024
 _MAX_RPC_REASSEMBLED_BYTES = 64 * 1024 * 1024
-# How many consecutive lines a torn frame may span before the reader gives up.
-# A frame arrives torn when a newline lands inside it or a write is partial and
-# the remainder follows on the next line; a handful of lines covers both.
-_MAX_TORN_FRAME_LINES = 8
-
-
-def _frame_snippet(text: str, limit: int = 240) -> str:
-    """Head *and* tail of an undecodable frame.
-
-    The head alone cannot say whether the data was truncated or merely split, so
-    the next occurrence is diagnosable from the message itself.
-    """
-    if len(text) <= limit:
-        return repr(text)
-    half = (limit - 5) // 2
-    return repr(f"{text[:half]} ... {text[-half:]}")
 _RPC_CHUNK_PAYLOAD_BYTES = 256 * 1024
 _RPC_MESSAGES_PAGE_BUSY_ERROR = "Cannot page messages while the session is changing"
 _RPC_MESSAGES_PAGE_STALE_ERROR = "RPC message cursor is stale"
@@ -421,10 +351,10 @@ class HostToolCompletedEvent:
     """A registered host tool's `execute()` returned without raising.
 
     Emitted by `RpcClient.on_host_tool_completed` for every dispatch path —
-    top-level call, `xd://` device write, or the eval bridge — unlike
-    `tool_execution_end`, which only names the transport tool the agent
-    invoked. `tool_call_id` is the id omp dispatched with; for eval-bridged
-    calls it is synthetic and matches no `tool_execution_*` event.
+    top-level call, a tool command run inside a `bash` call, or the eval
+    bridge — unlike `tool_execution_end`, which only names the transport tool
+    the agent invoked. `tool_call_id` is the id omp dispatched with; for
+    eval-bridged calls it is synthetic and matches no `tool_execution_*` event.
     """
 
     tool_name: str
@@ -438,6 +368,9 @@ class PromptTurn:
     messages: tuple[AgentMessage, ...]
     assistant_message: AssistantMessage | None
     assistant_text: str | None
+    result: PromptResultEvent | None = None
+    """The prompt's own `prompt_result`; None when the server handled the prompt
+    locally and answered `agentInvoked: false` without emitting one."""
 
     def require_assistant_text(self) -> str:
         if self.assistant_text is None:
@@ -511,7 +444,14 @@ class _PromptLifecycleCoordinator:
                 self.active_operation = None
 
 
-class RpcClient:
+class RpcClient(WireClient):
+    """Process-backed RPC client.
+
+    Command methods and per-frame `on_<type>` listeners come from the generated
+    `WireClient`; this class owns the transport, prompt lifecycle, extension UI,
+    and host tool/URI dispatch.
+    """
+
     def __init__(
         self,
         *,
@@ -528,6 +468,7 @@ class RpcClient:
         thinking: ThinkingLevel | None = None,
         append_system_prompt: str | None = None,
         provider_session_id: str | None = None,
+        session_id: str | None = None,
         tools: Sequence[str] | None = None,
         custom_tools: Sequence[HostTool[Any, Any]] | None = None,
         host_uris: Sequence[HostUri[Any]] | None = None,
@@ -535,6 +476,7 @@ class RpcClient:
         no_skills: bool = False,
         no_rules: bool = False,
         no_title: bool | None = None,
+        no_ui: bool = False,
         rpc_defaults: bool = True,
         extra_args: Sequence[str] = (),
         startup_timeout: float = 30.0,
@@ -542,7 +484,7 @@ class RpcClient:
         max_event_history: int | None = 10_000,
         max_stderr_chunks: int | None = 512,
     ) -> None:
-        self._command = tuple(command) if command is not None else None
+        self._argv = tuple(command) if command is not None else None
         self._executable = executable
         self._provider = provider
         self._model = model
@@ -555,6 +497,7 @@ class RpcClient:
         self._thinking = thinking
         self._append_system_prompt = append_system_prompt
         self._provider_session_id = provider_session_id
+        self._session_id = session_id
         self._tools = tuple(tools) if tools is not None else None
         self._custom_tools = tuple(custom_tools) if custom_tools is not None else ()
         self._host_uris = tuple(host_uris) if host_uris is not None else ()
@@ -562,6 +505,7 @@ class RpcClient:
         self._no_skills = no_skills
         self._no_rules = no_rules
         self._no_title = no_title
+        self._no_ui = no_ui
         self._rpc_defaults = rpc_defaults
         self._extra_args = tuple(extra_args)
         self._startup_timeout = startup_timeout
@@ -596,9 +540,14 @@ class RpcClient:
         self._async_errors = _BoundedHistory[BaseException](
             _DEFAULT_ERROR_HISTORY_LIMIT
         )
-        self._scheduled_agent_runs = 0
-        self._completed_agent_runs = 0
+        # Accepted prompt request ids still awaiting their `prompt_result`.
+        self._pending_prompt_ids: set[str] = set()
+        # `prompt_and_wait` slots keyed by request id: the prompt's result and
+        # the event-history index at which it arrived, once received.
+        self._prompt_results: dict[str, tuple[PromptResultEvent, int] | None] = {}
         self._last_schedule_async_error_index = 0
+        # Number of `session_settled` frames received; `wait_for_settled` waits for it to advance.
+        self._session_settled_count = 0
         self._ui_requests: queue.Queue[ExtensionUiRequest] = queue.Queue()
         self._stderr_chunks = _BoundedHistory[str](self._max_stderr_chunks)
         self._closed_error: BaseException | None = None
@@ -618,11 +567,8 @@ class RpcClient:
 
         self._notification_listeners: list[NotificationListener] = []
         self._event_listeners: list[AgentEventListener] = []
-        self._typed_event_listeners: dict[str, list[AgentEventListener]] = {}
-        self._ready_listeners: list[ReadyListener] = []
-        self._unknown_notification_listeners: list[UnknownNotificationListener] = []
-        self._ui_request_listeners: list[UiRequestListener] = []
-        self._extension_error_listeners: list[ExtensionErrorListener] = []
+        # Frame `type` → listeners registered through the generated `on_<type>` methods.
+        self._typed_listeners: dict[str, list[Callable[..., None]]] = {}
         self._protocol_error_listeners: list[ProtocolErrorListener] = []
         self._listener_error_listeners: list[ListenerErrorListener] = []
         self._host_tool_completed_listeners: list[HostToolCompletedListener] = []
@@ -652,6 +598,11 @@ class RpcClient:
         with self._state_lock:
             return self._listener_errors.snapshot()
 
+    @property
+    def ready(self) -> ReadyEvent | None:
+        """The server's startup `ready` frame; `None` before `start()` receives it."""
+        return self._ready_event
+
     def start(self) -> RpcClient:
         if self._process is not None:
             raise RpcError("RPC client is already started")
@@ -666,9 +617,9 @@ class RpcClient:
         self._frame_decoder = _RpcFrameDecoder()
         self._events.clear()
         self._async_errors.clear()
-        self._scheduled_agent_runs = 0
-        self._completed_agent_runs = 0
+        self._pending_prompt_ids.clear()
         self._last_schedule_async_error_index = 0
+        self._session_settled_count = 0
         self._ui_requests = queue.Queue()
         with self._state_lock:
             self._stderr_chunks.clear()
@@ -796,8 +747,8 @@ class RpcClient:
                     process.stderr.close()
                 except OSError:
                     pass
-            # Mark the client closed so any thread blocked in
-            # `_wait_for_agent_end` raises `RpcProcessExitError` instead of
+            # Mark the client closed so any thread blocked in a lifecycle
+            # wait raises `RpcProcessExitError` instead of
             # waiting for its request timeout. The stdout reader loop would
             # normally do this when it observes the closed pipe, but it
             # guards on `if not self._stopping:` — which is True by the time
@@ -863,6 +814,10 @@ class RpcClient:
                     pass
         return all(process is exclude for process, _ in self._survivors)
 
+    def on_host_tool_completed(self, listener: HostToolCompletedListener) -> Callable[[], None]:
+        self._host_tool_completed_listeners.append(listener)
+        return lambda: self._remove_listener(self._host_tool_completed_listeners, listener)
+
     def on_event(self, listener: AgentEventListener) -> Callable[[], None]:
         self._event_listeners.append(listener)
         return lambda: self._remove_listener(self._event_listeners, listener)
@@ -870,110 +825,6 @@ class RpcClient:
     def on_notification(self, listener: NotificationListener) -> Callable[[], None]:
         self._notification_listeners.append(listener)
         return lambda: self._remove_listener(self._notification_listeners, listener)
-
-    def on_ready(self, listener: ReadyListener) -> Callable[[], None]:
-        self._ready_listeners.append(listener)
-        return lambda: self._remove_listener(self._ready_listeners, listener)
-
-    def on_agent_start(self, listener: AgentStartListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("agent_start", listener)
-
-    def on_agent_end(self, listener: AgentEndListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("agent_end", listener)
-
-    def on_turn_start(self, listener: TurnStartListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("turn_start", listener)
-
-    def on_turn_end(self, listener: TurnEndListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("turn_end", listener)
-
-    def on_message_start(self, listener: MessageStartListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("message_start", listener)
-
-    def on_message_update(self, listener: MessageUpdateListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("message_update", listener)
-
-    def on_message_end(self, listener: MessageEndListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("message_end", listener)
-
-    def on_tool_execution_start(
-        self, listener: ToolExecutionStartListener
-    ) -> Callable[[], None]:
-        return self._add_typed_event_listener("tool_execution_start", listener)
-
-    def on_tool_execution_update(
-        self, listener: ToolExecutionUpdateListener
-    ) -> Callable[[], None]:
-        return self._add_typed_event_listener("tool_execution_update", listener)
-
-    def on_tool_execution_end(
-        self, listener: ToolExecutionEndListener
-    ) -> Callable[[], None]:
-        return self._add_typed_event_listener("tool_execution_end", listener)
-
-    def on_host_tool_completed(
-        self, listener: HostToolCompletedListener
-    ) -> Callable[[], None]:
-        """Subscribe to successful host-tool executions, whatever the dispatch path.
-
-        Fires on the tool's worker thread after `execute()` returns and before
-        the result is sent to omp, so the listener observes the completion
-        before the agent's turn can end. Fires even when omp cancelled the
-        call meanwhile — the tool's side effects already happened. Does not
-        fire for unregistered tools, non-object arguments, invalid params,
-        a raising `execute()`, or a result that is not a string/mapping.
-        """
-        self._host_tool_completed_listeners.append(listener)
-        return lambda: self._remove_listener(
-            self._host_tool_completed_listeners, listener
-        )
-
-    def on_auto_compaction_start(
-        self, listener: AutoCompactionStartListener
-    ) -> Callable[[], None]:
-        return self._add_typed_event_listener("auto_compaction_start", listener)
-
-    def on_auto_compaction_end(
-        self, listener: AutoCompactionEndListener
-    ) -> Callable[[], None]:
-        return self._add_typed_event_listener("auto_compaction_end", listener)
-
-    def on_auto_retry_start(
-        self, listener: AutoRetryStartListener
-    ) -> Callable[[], None]:
-        return self._add_typed_event_listener("auto_retry_start", listener)
-
-    def on_auto_retry_end(self, listener: AutoRetryEndListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("auto_retry_end", listener)
-
-    def on_retry_fallback_applied(
-        self, listener: RetryFallbackAppliedListener
-    ) -> Callable[[], None]:
-        return self._add_typed_event_listener("retry_fallback_applied", listener)
-
-    def on_retry_fallback_succeeded(
-        self, listener: RetryFallbackSucceededListener
-    ) -> Callable[[], None]:
-        return self._add_typed_event_listener("retry_fallback_succeeded", listener)
-
-    def on_ttsr_triggered(self, listener: TtsrTriggeredListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("ttsr_triggered", listener)
-
-    def on_todo_reminder(self, listener: TodoReminderListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("todo_reminder", listener)
-
-    def on_todo_auto_clear(self, listener: TodoAutoClearListener) -> Callable[[], None]:
-        return self._add_typed_event_listener("todo_auto_clear", listener)
-
-    def on_ui_request(self, listener: UiRequestListener) -> Callable[[], None]:
-        self._ui_request_listeners.append(listener)
-        return lambda: self._remove_listener(self._ui_request_listeners, listener)
-
-    def on_extension_error(
-        self, listener: ExtensionErrorListener
-    ) -> Callable[[], None]:
-        self._extension_error_listeners.append(listener)
-        return lambda: self._remove_listener(self._extension_error_listeners, listener)
 
     def on_protocol_error(self, listener: ProtocolErrorListener) -> Callable[[], None]:
         self._protocol_error_listeners.append(listener)
@@ -984,11 +835,33 @@ class RpcClient:
         return lambda: self._remove_listener(self._listener_error_listeners, listener)
 
     def on_unknown_notification(
-        self, listener: UnknownNotificationListener
+        self, listener: Callable[[UnknownNotification], None]
     ) -> Callable[[], None]:
-        self._unknown_notification_listeners.append(listener)
-        return lambda: self._remove_listener(
-            self._unknown_notification_listeners, listener
+        """Subscribe to frames this client does not model or could not parse."""
+        return self._listen("unknown", listener)
+
+    def _listen(
+        self, frame_type: str, listener: Callable[..., None]
+    ) -> Callable[[], None]:
+        listeners = self._typed_listeners.setdefault(frame_type, [])
+        listeners.append(listener)
+        return lambda: self._remove_listener(listeners, listener)
+
+    def _command(
+        self,
+        command: str,
+        params: Mapping[str, object],
+        *,
+        timeout: float | None = None,
+    ) -> JsonObject | None:
+        # Generated methods already omit unset optional params; a required `None`
+        # (e.g. `set_event_filter(None)`) must reach the wire.
+        return self._request_data(
+            command,
+            self._next_request_id(),
+            cast(Mapping[str, JsonValue], params),
+            drop_none=False,
+            timeout=timeout,
         )
 
     def install_headless_ui(
@@ -1004,7 +877,8 @@ class RpcClient:
 
         Passive UI methods such as notifications and status updates are ignored.
         Confirm dialogs default to `False`. Select, input, and editor requests
-        are cancelled unless an explicit value is provided.
+        are cancelled unless an explicit value is provided; `ask` requests are
+        always cancelled.
         """
 
         def handle(request: ExtensionUiRequest) -> None:
@@ -1043,6 +917,9 @@ class RpcClient:
                     self.send_ui_value(request.id, editor_value)
                 else:
                     self.cancel_ui_request(request.id)
+                return
+            if request.method in ("ask", "form"):
+                self.cancel_ui_request(request.id)
 
         return self.on_ui_request(handle)
 
@@ -1064,6 +941,48 @@ class RpcClient:
             {"type": "extension_ui_response", "id": request_id, "confirmed": confirmed}
         )
 
+    def send_ui_answers(self, request_id: str, answers: Sequence[AskAnswer]) -> None:
+        """Answer an `ask` request with one `AskAnswer` per question, in question order."""
+        wire_answers: list[JsonValue] = []
+        for answer in answers:
+            entry: JsonObject = {
+                "id": answer.id,
+                "selectedOptions": list(answer.selected_options),
+            }
+            if answer.custom_input is not None:
+                entry["customInput"] = answer.custom_input
+            wire_answers.append(entry)
+        self._send_notification(
+            {"type": "extension_ui_response", "id": request_id, "answers": wire_answers}
+        )
+
+    def send_ui_data(self, request_id: str, data: Mapping[str, str | bool | int | float | Sequence[str]]) -> None:
+        """Answer a `form` request with the submitted values by control `name`.
+
+        Use booleans for `<booldeck>` cards and omit skipped cards. Raises
+        `TypeError` for unsupported values or non-string sequence members,
+        and `ValueError` for non-finite floats, which JSON cannot carry.
+        """
+        wire_data: JsonObject = {}
+        for name, value in data.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"form field {name!r} must be a finite number, not {value!r}")
+            if isinstance(value, (str, bool, int, float)):
+                wire_data[name] = value
+                continue
+            if not isinstance(value, Sequence):
+                raise TypeError(
+                    f"form field {name!r} must be a string, a boolean, a number or a list of strings, not {type(value).__name__}"
+                )
+            # Members are checked too: a NaN inside a list would write invalid JSON the server cannot parse.
+            members = list(value)
+            if not all(isinstance(member, str) for member in members):
+                raise TypeError(f"form field {name!r} must be a list of strings, not {members!r}")
+            wire_data[name] = members
+        self._send_notification(
+            {"type": "extension_ui_response", "id": request_id, "data": wire_data}
+        )
+
     def cancel_ui_request(self, request_id: str, *, timed_out: bool = False) -> None:
         payload: JsonObject = {
             "type": "extension_ui_response",
@@ -1074,98 +993,6 @@ class RpcClient:
             payload["timedOut"] = True
         self._send_notification(payload)
 
-    def get_state(self) -> SessionState:
-        payload = self._request("get_state")
-        return parse_session_state(payload)
-
-    def set_fast_mode(self, enabled: bool) -> FastModeResult:
-        return parse_fast_mode_result(self._request("set_fast_mode", enabled=enabled))
-
-    def set_model(self, provider: str, model_id: str) -> ModelInfo:
-        payload = self._request("set_model", provider=provider, modelId=model_id)
-        model = parse_model_info(payload)
-        if model is None:
-            raise RpcError("set_model returned an empty payload")
-        return model
-
-    def cycle_model(self) -> ModelCycleResult | None:
-        return parse_model_cycle_result(self._request("cycle_model"))
-
-    def get_available_models(self) -> tuple[ModelInfo, ...]:
-        payload = self._request("get_available_models")
-        models = cast(list[JsonObject], payload.get("models") or [])
-        return tuple(filter(None, (parse_model_info(model) for model in models)))
-
-    def set_thinking_level(self, level: ThinkingLevel) -> None:
-        self._request("set_thinking_level", level=level)
-
-    def cycle_thinking_level(self) -> ThinkingLevelCycleResult | None:
-        return parse_thinking_level_cycle_result(self._request("cycle_thinking_level"))
-
-    def set_steering_mode(self, mode: SteeringMode) -> None:
-        self._request("set_steering_mode", mode=mode)
-
-    def set_follow_up_mode(self, mode: SteeringMode) -> None:
-        self._request("set_follow_up_mode", mode=mode)
-
-    def set_interrupt_mode(self, mode: InterruptMode) -> None:
-        self._request("set_interrupt_mode", mode=mode)
-
-    def compact(self, custom_instructions: str | None = None) -> CompactionResult:
-        payload = self._request("compact", customInstructions=custom_instructions)
-        return parse_compaction_result(payload)
-
-    def set_auto_compaction(self, enabled: bool) -> None:
-        self._request("set_auto_compaction", enabled=enabled)
-
-    def set_auto_retry(self, enabled: bool) -> None:
-        self._request("set_auto_retry", enabled=enabled)
-
-    def abort_retry(self) -> None:
-        self._request("abort_retry")
-
-    def bash(self, command: str) -> BashResult:
-        payload = self._request("bash", command=command)
-        return parse_bash_result(payload)
-
-    def abort_bash(self) -> None:
-        self._request("abort_bash")
-
-    def get_session_stats(self) -> SessionStats:
-        payload = self._request("get_session_stats")
-        return parse_session_stats(payload)
-
-    def export_html(self, output_path: str | Path | None = None) -> Path:
-        payload = self._request(
-            "export_html",
-            outputPath=str(output_path) if output_path is not None else None,
-        )
-        return Path(str(payload["path"]))
-
-    def new_session(self, parent_session: str | None = None) -> CancellationResult:
-        return parse_cancellation_result(
-            self._request("new_session", parentSession=parent_session)
-        )
-
-    def switch_session(self, session_path: str | Path) -> CancellationResult:
-        return parse_cancellation_result(
-            self._request("switch_session", sessionPath=str(session_path))
-        )
-
-    def branch(self, entry_id: str) -> BranchResult:
-        return parse_branch_result(self._request("branch", entryId=entry_id))
-
-    def get_branch_messages(self) -> tuple[BranchMessage, ...]:
-        return parse_branch_messages(self._request("get_branch_messages"))
-
-    def get_last_assistant_text(self) -> str | None:
-        payload = self._request("get_last_assistant_text")
-        value = payload.get("text")
-        return str(value) if isinstance(value, str) else None
-
-    def set_session_name(self, name: str) -> None:
-        self._request("set_session_name", name=name)
-
     def get_todos(self) -> tuple[TodoPhase, ...]:
         return self.get_state().todo_phases
 
@@ -1173,8 +1000,10 @@ class RpcClient:
         self, todos: Sequence[TodoSeed | TodoPhaseSeed]
     ) -> tuple[TodoPhase, ...]:
         phases = self._normalize_todo_phases(todos)
-        payload = self._request("set_todos", phases=cast(JsonValue, phases))
-        return parse_todo_phases(payload.get("todoPhases"))
+        data = self._command("set_todos", {"phases": phases})
+        return required(
+            expect_object(data, "set_todos"), "todoPhases", array(parse_todo_phase), "set_todos"
+        )
 
     def clear_todos(self) -> tuple[TodoPhase, ...]:
         return self.set_todos(())
@@ -1218,29 +1047,12 @@ class RpcClient:
                     )
                 ):
                     raise
-        payload = self._request("get_messages")
-        return parse_agent_messages(cast(JsonValue | None, payload.get("messages")))
-
-    def get_messages_page(
-        self, *, cursor: str | None = None, limit: int | None = None
-    ) -> MessagesPage:
-        payload = self._request("get_messages_page", cursor=cursor, limit=limit)
-        raw_total = payload.get("totalMessages")
-        if (
-            not isinstance(raw_total, int)
-            or isinstance(raw_total, bool)
-            or raw_total < 0
-        ):
-            raise RpcError("get_messages_page response has an invalid totalMessages")
-        raw_cursor = payload.get("nextCursor")
-        if raw_cursor is not None and not isinstance(raw_cursor, str):
-            raise RpcError("get_messages_page response has an invalid nextCursor")
-        return MessagesPage(
-            messages=parse_agent_messages(
-                cast(JsonValue | None, payload.get("messages"))
-            ),
-            total_messages=raw_total,
-            next_cursor=raw_cursor,
+        data = self._command("get_messages", {})
+        return required(
+            expect_object(data, "get_messages"),
+            "messages",
+            array(parse_agent_message),
+            "get_messages",
         )
 
     def set_custom_tools(self, tools: Sequence[HostTool[Any, Any]]) -> tuple[str, ...]:
@@ -1248,26 +1060,24 @@ class RpcClient:
         if self._process is None:
             return tuple(tool.name for tool in self._custom_tools)
 
-        payload = self._request(
-            "set_host_tools",
-            tools=cast(
-                JsonValue,
-                [
-                    {
-                        "name": tool.name,
-                        "label": tool.label,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                        "hidden": tool.hidden,
-                    }
-                    for tool in self._custom_tools
-                ],
-            ),
+        definitions: list[JsonObject] = []
+        for tool in self._custom_tools:
+            definition: JsonObject = {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+                "hidden": tool.hidden,
+                "readsSkillUris": tool.reads_skill_uris,
+            }
+            if tool.label is not None:
+                definition["label"] = tool.label
+            if tool.load_mode is not None:
+                definition["loadMode"] = tool.load_mode
+            definitions.append(definition)
+        data = self._command("set_host_tools", {"tools": definitions})
+        return required(
+            expect_object(data, "set_host_tools"), "toolNames", array(decode_str), "set_host_tools"
         )
-        tool_names = payload.get("toolNames") or []
-        if not isinstance(tool_names, list):
-            raise RpcError("set_host_tools response did not include toolNames")
-        return tuple(str(name) for name in tool_names)
 
     def set_host_uris(self, host_uris: Sequence[HostUri[Any]]) -> tuple[str, ...]:
         self._host_uris = tuple(host_uris)
@@ -1285,14 +1095,13 @@ class RpcClient:
                 entry["description"] = uri.description
             schemes_payload.append(entry)
 
-        payload = self._request(
+        data = self._command("set_host_uri_schemes", {"schemes": schemes_payload})
+        return required(
+            expect_object(data, "set_host_uri_schemes"),
+            "schemes",
+            array(decode_str),
             "set_host_uri_schemes",
-            schemes=cast(JsonValue, schemes_payload),
         )
-        schemes = payload.get("schemes") or []
-        if not isinstance(schemes, list):
-            raise RpcError("set_host_uri_schemes response did not include schemes")
-        return tuple(str(entry) for entry in schemes)
 
     def prompt(
         self,
@@ -1300,45 +1109,33 @@ class RpcClient:
         *,
         images: Sequence[ImageContent] | None = None,
         streaming_behavior: StreamingBehavior | None = None,
-    ) -> None:
-        self._request(
+    ) -> str:
+        """Submit a prompt and return its request id once accepted.
+
+        The prompt's `prompt_result` (see `on_prompt_result`) carries the same id.
+        """
+        request_id = self._next_request_id()
+        self._submit_prompt(
             "prompt",
+            request_id,
             message=message,
-            images=list(images) if images is not None else None,
+            images=cast(JsonValue, list(images)) if images is not None else None,
             streamingBehavior=streaming_behavior,
         )
-        self._mark_agent_run_scheduled()
-
-    def steer(
-        self, message: str, *, images: Sequence[ImageContent] | None = None
-    ) -> None:
-        self._request(
-            "steer",
-            message=message,
-            images=list(images) if images is not None else None,
-        )
-
-    def follow_up(
-        self, message: str, *, images: Sequence[ImageContent] | None = None
-    ) -> None:
-        self._request(
-            "follow_up",
-            message=message,
-            images=list(images) if images is not None else None,
-        )
-
-    def abort(self) -> None:
-        self._request("abort")
+        return request_id
 
     def abort_and_prompt(
         self, message: str, *, images: Sequence[ImageContent] | None = None
-    ) -> None:
-        self._request(
+    ) -> str:
+        """Abort the current run and submit a prompt; returns its request id."""
+        request_id = self._next_request_id()
+        self._submit_prompt(
             "abort_and_prompt",
+            request_id,
             message=message,
-            images=list(images) if images is not None else None,
+            images=cast(JsonValue, list(images)) if images is not None else None,
         )
-        self._mark_agent_run_scheduled()
+        return request_id
 
     def prompt_and_wait(
         self,
@@ -1348,33 +1145,94 @@ class RpcClient:
         streaming_behavior: StreamingBehavior | None = None,
         timeout: float | None = None,
     ) -> PromptTurn:
+        """Submit a prompt and wait for its own `prompt_result`, i.e. the agent's yield.
+
+        Returns every agent event streamed from submission until that result. A
+        terminal `agent_end` belonging to an earlier run does not end the wait.
+        Background jobs may still wake the session afterwards
+        (`turn.result.session_settled` is False); use `wait_for_settled()` to
+        wait until the session is done.
+        """
         operation = "prompt_and_wait"
         self._prompt_lifecycle.acquire(operation)
+        request_id = self._next_request_id()
+        with self._event_condition:
+            self._prompt_results[request_id] = None
         try:
             start_index = self._current_event_index()
             start_async_error_index = self._current_async_error_index()
-            self.prompt(message, images=images, streaming_behavior=streaming_behavior)
-            events = self._wait_for_agent_end(
-                start_index, start_async_error_index, timeout=timeout
+            agent_invoked = self._submit_prompt(
+                "prompt",
+                request_id,
+                message=message,
+                images=cast(JsonValue, list(images)) if images is not None else None,
+                streamingBehavior=streaming_behavior,
             )
-            return self._build_prompt_turn(events)
+            if not agent_invoked:
+                with self._event_condition:
+                    events = self._event_slice(
+                        start_index, self._events.current_index()
+                    )
+                return self._build_prompt_turn(events, None)
+            result, events = self._wait_for_prompt_result(
+                request_id, start_index, start_async_error_index, timeout=timeout
+            )
+            return self._build_prompt_turn(events, result)
         finally:
+            with self._event_condition:
+                self._prompt_results.pop(request_id, None)
             self._prompt_lifecycle.release(operation)
 
     def wait_for_idle(self, timeout: float | None = None) -> None:
+        """Wait until every prompt this client submitted has received its `prompt_result`."""
         operation = "wait_for_idle"
         self._prompt_lifecycle.acquire(operation)
         try:
-            if self._is_agent_idle():
-                self._check_async_errors()
-                return
-            start_index = self._current_event_index()
             start_async_error_index = self._current_async_error_index()
-            self._wait_for_agent_end(
-                start_index, start_async_error_index, timeout=timeout
-            )
+            deadline = time.monotonic() + (timeout if timeout is not None else 60.0)
+            with self._event_condition:
+                while True:
+                    if self._closed_error is not None:
+                        raise RpcProcessExitError(str(self._closed_error))
+                    self._raise_async_errors_since(start_async_error_index)
+                    if not self._pending_prompt_ids:
+                        self._raise_async_errors_since(
+                            self._last_schedule_async_error_index
+                        )
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RpcTimeoutError(
+                            f"Timed out waiting for prompt_result. Stderr: {self.stderr}"
+                        )
+                    self._event_condition.wait(remaining)
         finally:
             self._prompt_lifecycle.release(operation)
+
+    def wait_for_settled(self, timeout: float | None = None) -> None:
+        """Wait until the session is done: no live run, nothing queued, no background work.
+
+        Returns at once when `get_state()` reports the session settled; otherwise
+        blocks until the next `session_settled` frame. Unlike `prompt_and_wait()`,
+        which returns when the agent yields, this also waits out follow-up runs
+        triggered by async job results.
+        """
+        deadline = time.monotonic() + (timeout if timeout is not None else 60.0)
+        # Snapshot before querying state: a frame arriving in between still counts.
+        with self._event_condition:
+            start_count = self._session_settled_count
+        if self.get_state().is_settled:
+            return
+        with self._event_condition:
+            while self._session_settled_count == start_count:
+                if self._closed_error is not None:
+                    raise RpcProcessExitError(str(self._closed_error))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RpcTimeoutError(
+                        f"Timed out waiting for session_settled. Stderr: {self.stderr}"
+                    )
+                self._event_condition.wait(remaining)
 
     def collect_events(self, timeout: float | None = None) -> tuple[RpcAgentEvent, ...]:
         operation = "collect_events"
@@ -1399,29 +1257,102 @@ class RpcClient:
         with self._event_condition:
             return self._async_errors.current_index()
 
-    def _mark_agent_run_scheduled(self) -> None:
-        with self._event_condition:
-            self._scheduled_agent_runs += 1
-            self._last_schedule_async_error_index = self._async_errors.current_index()
+    def _submit_prompt(
+        self, command_type: str, request_id: str, **payload: JsonValue
+    ) -> bool:
+        """Send a prompt command, tracking it until its `prompt_result`.
 
-    def _mark_agent_run_completed(self) -> None:
+        Returns False when the server handled it locally (`agentInvoked: false`),
+        in which case no `prompt_result` follows.
+        """
+        # Registered before sending: the result may arrive before the response
+        # has been handed back to this thread.
         with self._event_condition:
-            self._completed_agent_runs += 1
+            self._pending_prompt_ids.add(request_id)
+            self._last_schedule_async_error_index = self._async_errors.current_index()
+        try:
+            data = self._request_with_id(command_type, request_id, payload)
+        except BaseException:
+            self._settle_prompt(request_id)
+            raise
+        if data.get("agentInvoked") is False:
+            self._settle_prompt(request_id)
+            return False
+        return True
+
+    def _settle_prompt(self, request_id: str) -> None:
+        with self._event_condition:
+            self._pending_prompt_ids.discard(request_id)
             self._event_condition.notify_all()
 
-    def _is_agent_idle(self) -> bool:
-        with self._event_condition:
-            return self._scheduled_agent_runs == self._completed_agent_runs
-
-    def _check_async_errors(self) -> None:
-        with self._event_condition:
-            errors = self._async_errors.snapshot_from(
-                self._last_schedule_async_error_index
+    def _raise_async_errors_since(self, start_async_error_index: int) -> None:
+        """Raise the first async error recorded since the index; caller holds `_event_condition`."""
+        if start_async_error_index < self._async_errors.offset:
+            raise RpcError(
+                "Async error history limit was exceeded while waiting for the agent. "
+                "Increase max_event_history if your host needs to retain more background failures."
             )
+        errors = self._async_errors.snapshot_from(start_async_error_index)
         if errors:
             raise errors[0]
 
-    def _build_prompt_turn(self, events: tuple[RpcAgentEvent, ...]) -> PromptTurn:
+    def _check_event_history(self, start_index: int) -> None:
+        """Fail once events since `start_index` were evicted; caller holds `_event_condition`."""
+        if start_index < self._events.offset:
+            raise RpcError(
+                "Event history limit was exceeded while waiting for the agent. "
+                "Increase max_event_history to retain more streamed events."
+            )
+
+    def _event_slice(
+        self, start_index: int, end_index: int
+    ) -> tuple[RpcAgentEvent, ...]:
+        """Parse retained events in `[start_index, end_index)`; caller holds `_event_condition`."""
+        self._check_event_history(start_index)
+        payloads = self._events.snapshot_from(start_index)[: end_index - start_index]
+        return tuple(cast(RpcAgentEvent, parse_notification(p)) for p in payloads)
+
+    def _wait_for_prompt_result(
+        self,
+        request_id: str,
+        start_index: int,
+        start_async_error_index: int,
+        timeout: float | None = None,
+    ) -> tuple[PromptResultEvent, tuple[RpcAgentEvent, ...]]:
+        deadline = time.monotonic() + (timeout if timeout is not None else 60.0)
+        with self._event_condition:
+            while True:
+                if self._closed_error is not None:
+                    raise RpcProcessExitError(str(self._closed_error))
+                self._check_event_history(start_index)
+                self._raise_async_errors_since(start_async_error_index)
+                slot = self._prompt_results.get(request_id)
+                if slot is not None:
+                    result, end_index = slot
+                    return result, self._event_slice(start_index, end_index)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RpcTimeoutError(
+                        f"Timed out waiting for prompt_result. Stderr: {self.stderr}"
+                    )
+                self._event_condition.wait(remaining)
+
+    def _record_prompt_result(self, result: PromptResultEvent) -> None:
+        with self._event_condition:
+            if result.id is not None:
+                self._pending_prompt_ids.discard(result.id)
+                if result.id in self._prompt_results:
+                    self._prompt_results[result.id] = (
+                        result,
+                        self._events.current_index(),
+                    )
+            self._event_condition.notify_all()
+
+    def _build_prompt_turn(
+        self,
+        events: tuple[RpcAgentEvent, ...],
+        result: PromptResultEvent | None,
+    ) -> PromptTurn:
         final_messages: tuple[AgentMessage, ...] = ()
         for event_index in range(len(events) - 1, -1, -1):
             event = events[event_index]
@@ -1452,6 +1383,7 @@ class RpcClient:
             assistant_text=assistant_text(assistant_message)
             if assistant_message is not None
             else None,
+            result=result,
         )
 
     @staticmethod
@@ -1494,34 +1426,16 @@ class RpcClient:
             while True:
                 if self._closed_error is not None:
                     raise RpcProcessExitError(str(self._closed_error))
+                self._check_event_history(start_index)
+                self._raise_async_errors_since(start_async_error_index)
 
-                if start_index < self._events.offset:
-                    raise RpcError(
-                        "Event history limit was exceeded while waiting for agent_end. "
-                        "Increase max_event_history to retain more streamed events."
-                    )
-
-                if start_async_error_index < self._async_errors.offset:
-                    raise RpcError(
-                        "Async error history limit was exceeded while waiting for agent_end. "
-                        "Increase max_event_history if your host needs to retain more background failures."
-                    )
-
-                async_errors = self._async_errors.snapshot_from(start_async_error_index)
-                if len(async_errors) > 0:
-                    raise async_errors[0]
-
-                event_payloads = self._events.snapshot_from(start_index)
+                end_index = self._events.current_index()
                 if any(
                     payload.get("type") == "agent_end"
                     and payload.get("isTerminal") is not False
-                    for payload in event_payloads
+                    for payload in self._events.snapshot_from(start_index)
                 ):
-                    events = tuple(
-                        cast(RpcAgentEvent, parse_notification(payload))
-                        for payload in event_payloads
-                    )
-                    return events
+                    return self._event_slice(start_index, end_index)
 
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1531,11 +1445,40 @@ class RpcClient:
                 self._event_condition.wait(remaining)
 
     def _request(self, command_type: str, **payload: JsonValue) -> JsonObject:
+        return self._request_with_id(command_type, self._next_request_id(), payload)
+
+    def _request_with_id(
+        self,
+        command_type: str,
+        request_id: str,
+        payload: Mapping[str, JsonValue],
+        *,
+        drop_none: bool = True,
+        timeout: float | None = None,
+    ) -> JsonObject:
+        """Send one command and return its `data` (`{}` when absent or null)."""
+        data = self._request_data(
+            command_type, request_id, payload, drop_none=drop_none, timeout=timeout
+        )
+        return data if data is not None else {}
+
+    def _request_data(
+        self,
+        command_type: str,
+        request_id: str,
+        payload: Mapping[str, JsonValue],
+        *,
+        drop_none: bool = True,
+        timeout: float | None = None,
+    ) -> JsonObject | None:
+        """Send one command and return its `data`, None when absent or null.
+
+        `timeout` overrides the client's `request_timeout` for this command.
+        """
         process = self._require_process()
-        request_id = self._next_request_id()
         envelope: JsonObject = {"id": request_id, "type": command_type}
         for key, value in payload.items():
-            if value is not None:
+            if value is not None or not drop_none:
                 envelope[key] = value
 
         response_queue: queue.Queue[JsonObject | BaseException] = queue.Queue(maxsize=1)
@@ -1552,7 +1495,9 @@ class RpcClient:
             raise
 
         try:
-            response = response_queue.get(timeout=self._request_timeout)
+            response = response_queue.get(
+                timeout=self._request_timeout if timeout is None else timeout
+            )
         except queue.Empty as exc:
             with self._state_lock:
                 self._pending.pop(request_id, None)
@@ -1573,7 +1518,7 @@ class RpcClient:
 
         data = response.get("data")
         if data is None:
-            return {}
+            return None
         return _clone_json_object(data)
 
     def _send_notification(self, payload: JsonObject) -> None:
@@ -1590,16 +1535,17 @@ class RpcClient:
     def _normalize_host_tool_event(self, payload: JsonObject) -> None:
         """Rename transport tool events for in-flight host-tool dispatches.
 
-        With `tools.xdev` enabled, omp mounts custom tools as `xd://` devices
-        and the agent invokes them through the `write` tool, so
-        `tool_execution_update`/`tool_execution_end` events report the
-        transport tool (`write`) rather than the host tool that actually ran.
+        With `tools.commands` enabled, omp mounts custom tools as commands in
+        the embedded bash engine and the agent runs them inside a `bash` call,
+        so `tool_execution_update`/`tool_execution_end` events report the
+        transport tool (`bash`) rather than the host tool that actually ran.
         The `host_tool_call` frame carries the outer call's `toolCallId` (the
-        device dispatch forwards it verbatim), which lets events for that call
-        be renamed to the executed host tool — consumers observe the same tool
-        names regardless of transport. A top-level call (xdev off) maps the
-        name onto itself. `tool_execution_start` precedes the `host_tool_call`
-        frame on the wire, so start events keep the transport name.
+        bash run forwards it verbatim), which lets events for that call be
+        renamed to the executed host tool — consumers observe the same tool
+        names regardless of dispatch path. A top-level call (tool commands off)
+        maps the name onto itself. `tool_execution_start` precedes the
+        `host_tool_call` frame on the wire, so start events keep the transport
+        name.
         """
         tool_call_id = payload.get("toolCallId")
         if not isinstance(tool_call_id, str):
@@ -1836,14 +1782,6 @@ class RpcClient:
         if pending is not None:
             pending.cancel_event.set()
 
-    def _add_typed_event_listener(
-        self, event_type: str, listener: TEventListener
-    ) -> Callable[[], None]:
-        listeners = self._typed_event_listeners.setdefault(event_type, [])
-        typed_listener = cast(AgentEventListener, listener)
-        listeners.append(typed_listener)
-        return lambda: self._remove_listener(listeners, typed_listener)
-
     @staticmethod
     def _normalize_todo_phases(
         todos: Sequence[TodoSeed | TodoPhaseSeed],
@@ -1851,59 +1789,42 @@ class RpcClient:
         if len(todos) == 0:
             return []
 
-        next_task_id = 1
-
-        def next_task() -> str:
-            nonlocal next_task_id
-            task_id = f"task-{next_task_id}"
-            next_task_id += 1
-            return task_id
+        def wire_item(
+            content: str,
+            status: TodoStatus,
+            details: object,
+            notes: object,
+        ) -> JsonObject:
+            item: JsonObject = {"content": content, "status": status}
+            if isinstance(details, str):
+                item["details"] = details
+            if isinstance(notes, str):
+                item["notes"] = [notes]
+            elif isinstance(notes, (list, tuple)) and all(isinstance(n, str) for n in notes):
+                item["notes"] = list(cast(Sequence[str], notes))
+            return item
 
         def normalize_todo_item(seed: TodoSeed) -> JsonObject:
             if isinstance(seed, str):
-                return {
-                    "id": next_task(),
-                    "content": seed,
-                    "status": cast(JsonValue, "pending"),
-                }
+                return {"content": seed, "status": "pending"}
 
             if isinstance(seed, TodoItem):
                 if seed.status not in _TODO_STATUS_VALUES:
                     raise RpcError(f"Unsupported todo status: {seed.status}")
-                return {
-                    "id": seed.id or next_task(),
-                    "content": seed.content,
-                    "status": cast(JsonValue, seed.status),
-                    "notes": seed.notes,
-                    "details": seed.details,
-                    "blocker": seed.blocker,
-                }
+                return wire_item(seed.content, seed.status, seed.details, seed.notes)
 
             content = seed.get("content")
             if not isinstance(content, str) or not content.strip():
                 raise RpcError("Todo items must provide a non-empty 'content' value")
 
-            raw_id = seed.get("id")
             raw_status = seed.get("status")
-            raw_notes = seed.get("notes")
-            raw_details = seed.get("details")
-            raw_blocker = seed.get("blocker")
             if isinstance(raw_status, str):
                 if raw_status not in _TODO_STATUS_VALUES:
                     raise RpcError(f"Unsupported todo status: {raw_status}")
                 status: TodoStatus = cast(TodoStatus, raw_status)
             else:
                 status = "pending"
-            return {
-                "id": str(raw_id)
-                if isinstance(raw_id, str) and raw_id
-                else next_task(),
-                "content": content,
-                "status": cast(JsonValue, status),
-                "notes": raw_notes if isinstance(raw_notes, str) else None,
-                "details": raw_details if isinstance(raw_details, str) else None,
-                "blocker": raw_blocker if isinstance(raw_blocker, str) else None,
-            }
+            return wire_item(content, status, seed.get("details"), seed.get("notes"))
 
         def is_phase_seed(seed: TodoSeed | TodoPhaseSeed) -> bool:
             if isinstance(seed, TodoPhase):
@@ -1912,54 +1833,46 @@ class RpcClient:
                 return False
             return "tasks" in seed or ("name" in seed and "content" not in seed)
 
-        def normalize_phase(seed: TodoPhaseSeed, index: int) -> JsonObject:
+        def normalize_phase(seed: TodoPhaseSeed) -> JsonObject:
             if isinstance(seed, TodoPhase):
-                phase_id = seed.id or f"phase-{index}"
                 name = seed.name
                 tasks = [normalize_todo_item(task) for task in seed.tasks]
             else:
                 raw_name = seed.get("name")
                 if not isinstance(raw_name, str) or not raw_name.strip():
                     raise RpcError("Todo phases must provide a non-empty 'name' value")
-                phase_id_value = seed.get("id")
                 raw_tasks = seed.get("tasks") or ()
                 if not isinstance(raw_tasks, Sequence) or isinstance(
                     raw_tasks, (str, bytes)
                 ):
                     raise RpcError("Todo phase 'tasks' must be a sequence")
-                phase_id = (
-                    str(phase_id_value)
-                    if isinstance(phase_id_value, str) and phase_id_value
-                    else f"phase-{index}"
-                )
                 name = raw_name
                 tasks = [
                     normalize_todo_item(cast(TodoSeed, task)) for task in raw_tasks
                 ]
 
-            return {"id": phase_id, "name": name, "tasks": tasks}
+            return {"name": name, "tasks": cast(JsonValue, tasks)}
 
         if any(is_phase_seed(todo) for todo in todos):
             phases: list[JsonObject] = []
-            for index, seed in enumerate(todos, start=1):
+            for seed in todos:
                 if not is_phase_seed(seed):
                     raise RpcError(
                         "Cannot mix flat todo items with todo phases in one set_todos() call"
                     )
-                phases.append(normalize_phase(cast(TodoPhaseSeed, seed), index))
+                phases.append(normalize_phase(cast(TodoPhaseSeed, seed)))
             return phases
 
         return [
             {
-                "id": "phase-1",
                 "name": "Todos",
                 "tasks": [normalize_todo_item(cast(TodoSeed, todo)) for todo in todos],
             }
         ]
 
     def _build_command(self) -> tuple[str, ...]:
-        if self._command is not None:
-            return self._command
+        if self._argv is not None:
+            return self._argv
 
         command: list[str] = [self._executable, "--mode", "rpc"]
         if self._provider:
@@ -1974,6 +1887,8 @@ class RpcClient:
             command.extend(["--append-system-prompt", self._append_system_prompt])
         if self._provider_session_id is not None:
             command.extend(["--provider-session-id", self._provider_session_id])
+        if self._session_id is not None:
+            command.extend(["--session-id", self._session_id])
         if self._tools is not None:
             if len(self._tools) == 0:
                 command.append("--no-tools")
@@ -1990,6 +1905,8 @@ class RpcClient:
         )
         if emit_no_title:
             command.append("--no-title")
+        if self._no_ui:
+            command.append("--no-ui")
         command.extend(self._extra_args)
         return tuple(command)
 
@@ -2022,43 +1939,22 @@ class RpcClient:
             return
 
         line_number = 0
-        # Raw lines of a frame that did not parse on its own. Glueing the next
-        # lines back on reconstructs the byte stream exactly, because text-mode
-        # iteration splits at a newline but keeps it in the returned line.
-        pending = ""
-        pending_first_line = 0
         try:
-            for raw_line in process.stdout:
+            for line in process.stdout:
                 line_number += 1
-                candidate = pending + raw_line
-                attempt = candidate.strip()
-                if not attempt:
-                    pending = ""
+                stripped = line.strip()
+                if not stripped:
                     continue
+
                 try:
-                    # `strict=False` tolerates a raw control character inside a
-                    # string: a frame that carries one is still the frame the
-                    # child meant to send, and rejecting it kills the run.
-                    raw_payload = json.loads(attempt, strict=False)
+                    raw_payload = json.loads(stripped)
                 except json.JSONDecodeError as exc:
-                    if not pending:
-                        pending_first_line = line_number
-                    glued_lines = line_number - pending_first_line
-                    if (
-                        glued_lines < _MAX_TORN_FRAME_LINES
-                        and len(candidate) <= _MAX_RPC_FRAME_BYTES
-                    ):
-                        # Torn frame (a split newline, or a partial write whose
-                        # remainder lands on the following line). Retry once the
-                        # rest arrives instead of raising; the bounded attempts
-                        # below keep a genuinely corrupt stream loud.
-                        pending = candidate
-                        continue
+                    snippet = stripped
+                    if len(snippet) > 240:
+                        snippet = f"{snippet[:237]}..."
                     raise RpcError(
-                        f"Failed to decode RPC output on line {line_number}: {exc}. "
-                        f"Frame: {_frame_snippet(attempt)} ({len(candidate)} bytes over {glued_lines} lines)"
+                        f"Failed to decode RPC output on line {line_number}: {exc}. Frame: {snippet!r}"
                     ) from exc
-                pending = ""
                 if (
                     isinstance(raw_payload, dict)
                     and raw_payload.get("type") == "rpc_chunk"
@@ -2103,7 +1999,13 @@ class RpcClient:
                         self._append_async_error(
                             RpcError(f"Failed to parse terminal agent_end: {exc}")
                         )
-                        self._mark_agent_run_completed()
+                    elif payload_type == "prompt_result":
+                        self._append_async_error(
+                            RpcError(f"Failed to parse prompt_result: {exc}")
+                        )
+                        prompt_id = payload.get("id")
+                        if isinstance(prompt_id, str):
+                            self._settle_prompt(prompt_id)
                 self._dispatch_listeners(
                     "notification",
                     notification.type,
@@ -2111,68 +2013,30 @@ class RpcClient:
                     notification,
                 )
 
+                # Client state first, so a listener observes it already updated.
                 if isinstance(notification, ReadyEvent):
                     self._ready_event = notification
                     self._ready_received = True
                     self._ready.set()
-                    self._dispatch_listeners(
-                        "ready",
-                        notification.type,
-                        self._ready_listeners,
-                        notification,
-                    )
-                    continue
-
-                if isinstance(notification, ExtensionUiRequest):
+                elif isinstance(notification, ExtensionUiRequest):
                     self._ui_requests.put(notification)
+                elif isinstance(notification, PromptResultEvent):
+                    self._record_prompt_result(notification)
+                elif isinstance(notification, SessionSettledEvent):
+                    with self._event_condition:
+                        self._session_settled_count += 1
+                        self._event_condition.notify_all()
+                elif isinstance(notification, RpcAgentEvent):
+                    self._append_event(payload)
                     self._dispatch_listeners(
-                        "ui_request",
-                        notification.type,
-                        self._ui_request_listeners,
-                        notification,
+                        "event", notification.type, self._event_listeners, notification
                     )
-                    continue
 
-                if isinstance(notification, ExtensionError):
-                    self._dispatch_listeners(
-                        "extension_error",
-                        notification.type,
-                        self._extension_error_listeners,
-                        notification,
-                    )
-                    continue
-
-                if isinstance(notification, UnknownNotification):
-                    self._dispatch_listeners(
-                        "unknown_notification",
-                        notification.type,
-                        self._unknown_notification_listeners,
-                        notification,
-                    )
-                    continue
-
-                event = cast(RpcAgentEvent, notification)
-                self._append_event(payload)
-                if (
-                    isinstance(event, AgentEndEvent)
-                    and event.is_terminal is not False
-                ):
-                    self._mark_agent_run_completed()
                 self._dispatch_listeners(
-                    "event", event.type, self._event_listeners, event
-                )
-                self._dispatch_listeners(
-                    "typed_event",
-                    event.type,
-                    self._typed_event_listeners.get(event.type, []),
-                    event,
-                )
-            # A frame still buffered when the stream ends never completed. Report
-            # it rather than dropping it: a truncated or non-JSON child stays loud.
-            if pending:
-                raise RpcError(
-                    "Failed to decode RPC output: unterminated frame at end of stream. "
-                    f"Frame: {_frame_snippet(pending.strip())} ({len(pending)} bytes)"
+                    "typed",
+                    notification.type,
+                    self._typed_listeners.get(notification.type, []),
+                    notification,
                 )
         except Exception as exc:
             self._mark_closed(exc)
@@ -2246,7 +2110,6 @@ class RpcClient:
             self._append_async_error(
                 RpcCommandError(protocol_error.command, protocol_error.remote_error)
             )
-            self._mark_agent_run_completed()
 
         self._record_protocol_error(protocol_error)
 
