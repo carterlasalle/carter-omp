@@ -729,6 +729,30 @@ def test_run_rpc_waits_for_background_session_to_settle(
     assert fake.wait_for_settled_calls == 1
 
 
+def test_run_rpc_timeout_after_terminal_action_is_not_a_failure(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout/stall after the deliverable host tool ran must let the event
+    complete: scc#63 opened PR #79 seconds before the hard timeout, and the
+    failed event skipped final label consumption."""
+    from omp_rpc import RpcTimeoutError
+
+    def on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        client.emit_host_tool_completed("gh_open_pr")
+        raise RpcTimeoutError("Timed out waiting for prompt_result")
+
+    _install_prompt_hook(monkeypatch, on_prompt)
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    result = worker._run_rpc_blocking(
+        inputs,
+        task_kind="triage_issue",
+        prompt="x",
+        bindings=bindings,  # type: ignore[arg-type]
+    )
+
+    assert result is None
+
+
 def test_managed_rpc_client_reaps_survivors_after_context_exit() -> None:
     """`stop()` can return False while omp is still disposing; exiting the
     client must keep polling `reap()` so the exited child is not left defunct."""

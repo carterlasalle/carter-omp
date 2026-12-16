@@ -524,6 +524,20 @@ def _task_timeout(settings: Settings, task_kind: str) -> float:
     return settings.release_task_timeout_seconds if task_kind == "handle_release_ci" else settings.task_timeout_seconds
 
 
+# trace:v1 id=impl.worker-terminal-action-reached work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _terminal_action_reached(*, task_kind: str, tools_called: set[str]) -> bool:
+    """True iff the task's terminal host tool completed during this run."""
+    if task_kind == "review_pr":
+        return bool(tools_called & _TERMINAL_REVIEW_TOOLS)
+    if task_kind == "handle_release_ci":
+        return bool(tools_called & _TERMINAL_RELEASE_TOOLS)
+    if task_kind == "handle_comment":
+        return bool(tools_called & _TERMINAL_COMMENT_TOOLS)
+    if task_kind == "triage_issue":
+        return bool(tools_called & _TERMINAL_TRIAGE_TOOLS)
+    return False
+
+
 # trace:v1 id=impl.worker-needs-completion-reminder work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _needs_completion_reminder(
     *,
@@ -1562,6 +1576,24 @@ def _run_rpc_blocking(
                 if turn is None:
                     return None
             except BaseException as exc:
+                # A timeout/stall/cancel that lands after the deliverable host
+                # tool completed must not turn a finished run into a failed
+                # event: e.g. `gh_open_pr` completed 3s before the hard timeout
+                # on scc#63, and marking the event failed skipped final label
+                # consumption even though the PR was already open.
+                if isinstance(exc, (RpcError, RpcProcessExitError, TimeoutError)) and _terminal_action_reached(
+                    task_kind=task_kind, tools_called=tools_called
+                ):
+                    log.warning(
+                        "rpc_terminal_action_before_interrupt",
+                        extra={
+                            "issue": bindings.issue_key,
+                            "task": task_kind,
+                            "error": type(exc).__name__,
+                            "stalled": watch.fired,
+                        },
+                    )
+                    return None
                 # The stall kill surfaces as an RPC error; report the silence
                 # instead, which is the actionable fact.
                 if watch.fired:
@@ -1571,9 +1603,20 @@ def _run_rpc_blocking(
                 hard_timer.cancel()
                 watch.stop()
             assert turn is not None  # returned above when None; narrows for LSP
-            if watch.fired:
-                raise AgentStalledError(watch.reason())
-            if hard_timeout_fired.is_set():
+            if watch.fired or hard_timeout_fired.is_set():
+                if _terminal_action_reached(task_kind=task_kind, tools_called=tools_called):
+                    log.warning(
+                        "rpc_terminal_action_before_interrupt",
+                        extra={
+                            "issue": bindings.issue_key,
+                            "task": task_kind,
+                            "error": "hard_timeout" if hard_timeout_fired.is_set() else "stalled",
+                            "stalled": watch.fired,
+                        },
+                    )
+                    return None
+                if watch.fired:
+                    raise AgentStalledError(watch.reason())
                 raise TimeoutError("omp task exceeded hard timeout")
             if turn.assistant_message is not None:
                 stop_reason = turn.assistant_message.get("stopReason")

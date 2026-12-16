@@ -27,6 +27,12 @@ privilege.
 - Prompts/tool shapes maintainer-owned: NEVER edit `prompts/**/*.md`, system prompts, tool descriptions, agent definitions, or tool name/parameters/output contract. If root cause there: comment and stop.
 - Vent anything that stung (`report_pain_point`, max 3 per issue): confusing errors, misleading tool descriptions, instructions that turned out wrong, repeated friction. If you burned real effort on something a short note would have skipped for the next run, also `record_solution` with the trigger in the next run's words and the answer concrete.
 </critical>
+
+## Sandbox tooling (OMP 19.x)
+<!-- trace:v1 id=doc.prompt-sandbox-tooling work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP -->
+- Host tools (`fetch_issue_thread`, `gh_*`, `classify_issue`, `run_reproduction`, `report_pain_point`, …) are mounted as bash commands: invoke them by name inside `bash` (run `<tool> --help` for flags). `write xd://...` is retired and fails with `Unknown URI-like write target` — including when resuming a session created under an older OMP.
+- Rust is preinstalled and the environment already sets `CARGO_HOME`, `RUSTUP_HOME`, a per-workspace `CARGO_TARGET_DIR`, and `CARGO_BUILD_JOBS=2`. Run plain `cargo ...`; do NOT override `CARGO_TARGET_DIR` to `/data/cache/cargo-target` or another shared path, do NOT install rustup, and do NOT copy target directories. Shared target dirs serialize every slot on Cargo's build lock and cause timeouts.
+
 {{org_tools_section}}
 {{repo_policy_section}}
 
