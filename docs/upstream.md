@@ -365,3 +365,15 @@ tenth is `c4d3204` itself, recorded below.
   wording (pinned 18.2.11 transport), `6e91ece936` contrast-probe dedup
   beyond the harness swap, and the remaining `b1a3ae0b07` non-web hunks.
   Fixes carter-omp#115.
+- `220c34bc89cdbe1aa710c57eb4734774d7e2fa84` (2026-12-06; this watch
+  notice, carter-omp#126) — `Merge PR #18169: fix(robomp): make agent event
+  history limit configurable`. Reviewed the ten listed `python/robomp`
+  commits (`068535f989` through `220c34bc89`): every one is already on
+  `main` via the carter-omp#112 (`896baa81f87`) and carter-omp#115
+  (`01e750fea6`) ports — configurable event history limit
+  (`CARTER_OMP_MAX_EVENT_HISTORY`), pre-execute host-tool rejection audit +
+  `classify_pr` gate, bounded interrupted-delivery recovery, paused-pool
+  status-contract tests, single-addon natives triple, shared chrome harness
+  + `--chrome`, `gh_push_branch` base override, duplicate-close flow, and the
+  user-caused merit gate. Verified against `main` (`902caba9d3`): no new
+  diff; nothing to port. Fixes carter-omp#126.
