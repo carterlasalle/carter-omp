@@ -50,6 +50,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -620,8 +621,11 @@ def _reap_slot(slot_uid: int | None) -> None:
     _sweep_slot_tmp(slot_uid)
 
 
-def _sweep_slot_tmp(slot_uid: int, tmp_root: Path = Path("/tmp")) -> None:
+def _sweep_slot_tmp(slot_uid: int, tmp_root: Path | None = None) -> None:
     """Delete every entry `slot_uid` owns under the container-wide `/tmp`.
+
+    Defaults to the orchestrator's temp dir, which is `/tmp` in the image:
+    only slot child processes get their own `TMPDIR`, never this process.
 
     `TMPDIR` points slots at their workspace's `.omp-tmp`, but agents still
     write literal `/tmp/<name>` paths. Left behind, such a file is readable by
@@ -633,7 +637,8 @@ def _sweep_slot_tmp(slot_uid: int, tmp_root: Path = Path("/tmp")) -> None:
     cannot redirect this root-run sweep. Slot-owned directories are removed
     only once empty, leaving other slots' files inside them untouched.
     """
-    for _, dirnames, filenames, dirfd in os.fwalk(tmp_root, topdown=False, follow_symlinks=False):
+    root = Path(tempfile.gettempdir()) if tmp_root is None else tmp_root
+    for _, dirnames, filenames, dirfd in os.fwalk(root, topdown=False, follow_symlinks=False):
         for name in (*filenames, *dirnames):
             try:
                 st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
