@@ -461,6 +461,28 @@ def _write_omp_overlay(settings: Settings) -> Path | None:
     return path
 
 
+# trace:v1 id=impl.worker-write-rules-file work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
+def _write_rules_file(workspace: Workspace, rules_text: str) -> Path | None:
+    """Write the fresh RULES.md copy into the workspace's context workdir.
+
+    OMP runs with cwd inside the repository worktree, so writing `.omp/RULES.md`
+    there would dirty the tree; the same text is also appended to the system
+    prompt on every launch/resume. This copy preserves the per-run rule artifact
+    in the context workdir without polluting the repository.
+    """
+    path = workspace.context_dir / "RULES.md"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(rules_text.rstrip() + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("rules context file unwritable", extra={"path": str(path), "err": str(exc)[:160]})
+        return None
+    return path
+
+
 # trace:v1 id=impl.worker-agent-env work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _build_extra_env(settings: Settings) -> dict[str, str]:
     """Build the env overlay passed to the omp subprocess.
@@ -1428,6 +1450,9 @@ def _run_rpc_blocking(
             org_tools_section=org_prompt_section,
             repo_policy_section=repo_policy_section,
         )
+    rules_text = persona.rules(repo=inputs.repo, bot_login=inputs.settings.bot_login)
+    _write_rules_file(inputs.workspace, rules_text)
+    append_system_prompt = f"{append_system_prompt.rstrip()}\n\n{rules_text}\n"
 
     # Telemetry for the GitHub message footer: which model ran, how long it has
     # been going, and what it has cost so far (accumulated from the

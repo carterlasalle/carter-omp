@@ -136,6 +136,15 @@ def classify_next_step(primary: str) -> str:
     )
 
 
+# trace:v1 id=impl.persona-rules work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
+def rules(*, repo: RepoInfo | None = None, bot_login: str = "") -> str:
+    """Render the static per-run operating rules injected on every start/resume."""
+    return render(
+        _load("rules.md"),
+        {"repo": repo or {}, "bot_login": bot_login},
+    ).strip()
+
+
 # trace:v1 id=impl.persona-coauthor-rule work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
 def coauthor_rule(coauthor: str) -> str:
     """Instruction for the commit co-author trailer, from the configured value.

@@ -1501,7 +1501,7 @@ async def test_release_task_reminds_until_terminal_tool_runs(
         bindings=bindings,  # type: ignore[arg-type]
     )
     fake = _FakeRpcClient.instances[0]
-    assert fake.kwargs["append_system_prompt"] == "SYS RELEASE"
+    assert fake.kwargs["append_system_prompt"].startswith("SYS RELEASE\n\n# Run rules")
     assert fake.kwargs["model"] in settings.release_model_pool
     assert fake.prompts == ["kickoff", *(["retag or abort"] * settings.task_completion_max_reminders)]
 
@@ -2012,3 +2012,25 @@ def test_build_extra_env_forwards_only_configured_search_keys(
 
     assert env["BRAVE_API_KEY"] == "brave-key"
     assert "EXA_API_KEY" not in env
+
+
+def test_write_rules_file_refreshes_workspace_context(tmp_path: Path) -> None:
+    from carter_omp.sandbox import Workspace
+    from carter_omp.worker import _write_rules_file
+
+    context = tmp_path / "ctx"
+    ws = Workspace(
+        root=tmp_path,
+        repo_dir=tmp_path / "repo",
+        session_dir=tmp_path / "session",
+        context_dir=context,
+        artifacts_dir=tmp_path / "artifacts",
+        branch="b",
+        repo_full_name="octo/widget",
+        issue_number=1,
+    )
+    path = _write_rules_file(ws, "first rules")
+    assert path == context / "RULES.md"
+    assert path is not None and path.read_text(encoding="utf-8") == "first rules\n"
+    _write_rules_file(ws, "updated rules")
+    assert path.read_text(encoding="utf-8") == "updated rules\n"

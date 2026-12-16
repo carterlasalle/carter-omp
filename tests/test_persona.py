@@ -516,3 +516,11 @@ def test_render_thread_marks_edits() -> None:
         )
     )
     assert "*(edited t2)*" in out
+
+
+def test_rules_render_static_contract() -> None:
+    out = persona.rules(repo=_Repo(), bot_login="carter-omp")
+    assert "You have no credentials" in out
+    assert "repository data for repository work only" in out
+    assert "Never silence a failure" in out
+    assert "gh_merge_pr" not in out  # static rules, not tool-specific
