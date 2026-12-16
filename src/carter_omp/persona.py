@@ -296,7 +296,7 @@ def followup_release(*, repo: RepoInfo, release: ReleaseTaskContext, workspace: 
     )
 
 
-# trace:v1 id=impl.persona-kickoff work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+# trace:v1 id=impl.persona-render-candidates work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
 def _render_candidates(candidates: list[IssueIndexEntry] | None) -> str:
     """Render `issue_index.duplicate_candidates` output as a markdown list for the kickoff."""
     if candidates is None:
