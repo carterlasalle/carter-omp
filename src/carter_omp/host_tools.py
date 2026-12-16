@@ -16,7 +16,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn, Protocol
@@ -375,6 +375,11 @@ class ToolBindings:
     # without a live RpcClient.
     abort: AbortController | None = None
     release: ReleaseToolContext | None = None
+    # Tool call ids whose `execute()` was entered, recorded by the wrapper in
+    # `build`. The worker consults it on an errored `tool_execution_end` to
+    # tell calls rejected before `execute()` (no audit row yet) from failures
+    # `execute()` already audited, then drops the id.
+    entered_tool_calls: set[str] = field(default_factory=set)
     # Per-run telemetry for the message footer; None outside a real run.
     stats: RunStats | None = None
     # Re-mint the per-run proxy token from the run's *current* branch/PR.
@@ -3000,6 +3005,7 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
         _raise_command(message)
 
     def execute(args: dict[str, Any]) -> str:
+        bindings.require(Capability.COMMENT, "gh_close_duplicate", args)
         if bindings.inbound_is_pr:
             refuse(args, "gh_close_duplicate closes issues only; this thread is a PR.")
         issue = _require_issue(bindings)
@@ -3525,6 +3531,10 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
     # trace:v1 id=impl.host-tools-submit-pr-review-execute work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
     def execute(args: dict[str, Any]) -> str:
         _require_review_mode(bindings, "submit_pr_review", args)
+        if not bindings.db.has_successful_tool_call(bindings.issue_key, "classify_pr"):
+            msg = "submit_pr_review requires a prior successful classify_pr for this PR; call classify_pr first."
+            _audit(bindings, "submit_pr_review", args, error=msg)
+            _raise_command(msg)
         body = args.get("body")
         if not isinstance(body, str) or not body.strip():
             msg = "submit_pr_review requires a non-empty 'body'."
@@ -4460,7 +4470,18 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         tools.append(_build_release_retag(bindings))
     if Capability.EDIT_WORKTREE in caps:
         tools += [_build_repro_record(bindings), _build_run_reproduction(bindings), _build_mark_unable(bindings)]
-    return tuple(tools)
+    return tuple(_track_entry(bindings, tool) for tool in tools)
+
+
+def _track_entry(bindings: ToolBindings, tool: HostTool[Any, Any]) -> HostTool[Any, Any]:
+    """Record each call id that reaches `execute()` in `bindings.entered_tool_calls`."""
+    inner = tool.execute
+
+    def execute(args: Any, ctx: HostToolContext[Any]) -> Any:
+        bindings.entered_tool_calls.add(ctx.tool_call_id)
+        return inner(args, ctx)
+
+    return replace(tool, execute=execute)
 
 
 __all__ = ["AbortController", "ReleaseToolContext", "ToolBindings", "build"]

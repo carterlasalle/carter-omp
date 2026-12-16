@@ -25,6 +25,12 @@ Closest matches in the local issue index (text similarity; expect false hits):
 
 ---
 
+Closest matches in the local issue index (text similarity; expect false hits):
+
+{{candidates}}
+
+---
+
 Worktree: cwd; working branch ready for commits if classification calls for code. MUST complete:
 
 1. **Triage first.** The issue body and every comment so far are inline above — read them before classifying. Open every plausible match above with `fetch_issue_thread(number=N)` and compare symptoms and cause, NEVER titles alone; then `gh_search_issues` for further duplicates and already-merged fixes — reporter may use an older release than worktree; then call `classify_issue(primary=..., priority=..., functional=[...], rationale=...)`.
