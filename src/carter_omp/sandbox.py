@@ -621,6 +621,7 @@ def _reap_slot(slot_uid: int | None) -> None:
     _sweep_slot_tmp(slot_uid)
 
 
+# trace:v1 id=impl.sandbox-sweep-slot-tmp work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _sweep_slot_tmp(slot_uid: int, tmp_root: Path | None = None) -> None:
     """Delete every entry `slot_uid` owns under the container-wide `/tmp`.
 
