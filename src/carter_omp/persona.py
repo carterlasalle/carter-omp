@@ -547,6 +547,119 @@ def followup_review(
     )
 
 
+# trace:v1 id=impl.persona-clip-text work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _clip_text(text: str, limit: int = 4000) -> str:
+    body = text.strip()
+    if len(body) <= limit:
+        return body
+    return body[:limit].rstrip() + f"\n… ({len(body) - limit} more characters omitted)"
+
+
+# trace:v1 id=impl.persona-pr-followup-sections work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _render_pr_followup_sections(
+    *,
+    conflict: bool,
+    review_comments: list[Any],
+    reviews: list[Any],
+    comments: list[Any],
+    ci_failures: list[dict[str, Any]],
+    ci_errors: list[str],
+) -> dict[str, str]:
+    conflict_section = (
+        "PR currently conflicts with its base branch and cannot merge. Merge/rebase the base branch and resolve all conflicts."
+        if conflict
+        else "None."
+    )
+
+    ci_parts: list[str] = []
+    for run in ci_failures:
+        lines = [
+            f"### `{run.get('name') or 'workflow'}` — {run.get('conclusion') or 'failed'} "
+            f"([run #{run.get('id')}]({run.get('html_url') or ''}))"
+        ]
+        for job in run.get("jobs") or []:
+            steps = ", ".join(str(step) for step in job.get("failed_steps") or [])
+            lines.append(
+                f"- Job `{job.get('name') or ''}` — {job.get('conclusion') or ''} "
+                f"([job]({job.get('html_url') or ''}))" + (f"; failed steps: {steps}" if steps else "")
+            )
+            tail = str(job.get("log_tail") or "").strip()
+            if tail:
+                lines.append("```text\n" + _clip_text(tail, 6000) + "\n```")
+        ci_parts.append("\n".join(lines))
+    if ci_errors:
+        ci_parts.append("Notes: " + "; ".join(ci_errors))
+    ci_section = "\n\n".join(ci_parts) if ci_parts else "None."
+
+    # trace:exempt reason=internal-detail
+    def _review_comment_line(comment: Any) -> str:
+        line = getattr(comment, "line", None)
+        anchor = str(getattr(comment, "path", "") or "") + (f":L{line}" if isinstance(line, int) else "")
+        return (
+            f"### @{getattr(comment, 'author', '') or 'unknown'} — `{anchor}` (id {getattr(comment, 'id', 0)})\n\n"
+            f"{_clip_text(str(getattr(comment, 'body', '') or ''))}"
+        )
+
+    review_comments_section = "\n\n".join(_review_comment_line(c) for c in review_comments) or "None."
+
+    # trace:exempt reason=internal-detail
+    def _review_line(review: Any) -> str:
+        return (
+            f"### @{getattr(review, 'author', '') or 'unknown'} — {getattr(review, 'state', '') or 'COMMENTED'} "
+            f"(id {getattr(review, 'id', 0)})\n\n{_clip_text(str(getattr(review, 'body', '') or ''))}"
+        )
+
+    reviews_section = "\n\n".join(_review_line(r) for r in reviews) or "None."
+
+    # trace:exempt reason=internal-detail
+    def _comment_line(comment: Any) -> str:
+        return (
+            f"### @{getattr(comment, 'author', '') or 'unknown'} — comment "
+            f"(id {getattr(comment, 'id', 0)})\n\n{_clip_text(str(getattr(comment, 'body', '') or ''))}"
+        )
+
+    comments_section = "\n\n".join(_comment_line(c) for c in comments) or "None."
+    return {
+        "conflict": conflict_section,
+        "ci": ci_section,
+        "review_comments": review_comments_section,
+        "reviews": reviews_section,
+        "comments": comments_section,
+    }
+
+
+# trace:v1 id=impl.persona-followup-pr work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def followup_pr(
+    *,
+    repo: RepoInfo,
+    pr: PullRequestInfo,
+    workspace: Workspace,
+    conflict: bool,
+    review_comments: list[Any],
+    reviews: list[Any],
+    comments: list[Any],
+    ci_failures: list[dict[str, Any]],
+    ci_errors: list[str],
+) -> str:
+    """Prompt for an own-PR follow-up turn (comments/CI/conflict)."""
+    return render(
+        _load("followup_pr.md"),
+        {
+            "repo": repo,
+            "pr": pr,
+            "workspace": workspace,
+            "sections": _render_pr_followup_sections(
+                conflict=conflict,
+                review_comments=review_comments,
+                reviews=reviews,
+                comments=comments,
+                ci_failures=ci_failures,
+                ci_errors=ci_errors,
+            ),
+        },
+    )
+
+
 def unable_to_reproduce_comment(*, diagnosis: str, info_needed: str) -> str:
     return render(
         _load("unable_to_reproduce_comment.md"),

@@ -49,6 +49,14 @@ tasks = [
   "gh_push_branch, then gh_post_comment reply",
 ]
 
+[[handle_pr_followup]]
+name = "Own PR follow-up"
+tasks = [
+  "Read every pending review comment, review, comment, CI failure, and conflict state",
+  "Fix each root cause on the PR branch; resolve conflicts with the base branch",
+  "Run verification, gh_push_branch, then one gh_post_comment summarizing every fix",
+]
+
 [[handle_release_ci]]
 name = "Diagnose"
 tasks = [

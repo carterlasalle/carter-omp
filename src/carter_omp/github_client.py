@@ -67,6 +67,7 @@ class RepoInfo:
     private: bool
 
 
+# trace:v1 id=impl.github-pull-request-info work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 @dataclass(slots=True, frozen=True)
 class PullRequestInfo:
     repo: str
@@ -80,6 +81,10 @@ class PullRequestInfo:
     title: str = ""
     body: str = ""
     head_sha: str = ""
+    base_sha: str = ""
+    draft: bool = False
+    mergeable: bool | None = None
+    mergeable_state: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -91,6 +96,7 @@ class PullRequestFileInfo:
     patch: str = ""
 
 
+# trace:v1 id=impl.github-workflow-run-info work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 @dataclass(slots=True, frozen=True)
 class WorkflowRunInfo:
     """GitHub Actions workflow run for release verdict aggregation."""
@@ -104,6 +110,7 @@ class WorkflowRunInfo:
     head_sha: str
     html_url: str
     run_attempt: int
+    created_at: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -826,7 +833,7 @@ class GitHubClient:
         repo: str,
         title: str,
         body: str,
-        labels: Sequence[str] = (),
+        labels: Sequence[str] | None = None,
     ) -> IssueSummary:
         """Create an issue. Unknown labels are retried without them.
 
@@ -1038,6 +1045,7 @@ class GitHubClient:
         return str(data["login"])
 
 
+# trace:v1 id=impl.github-workflow-run-from-payload work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _workflow_run_from_payload(data: Mapping[str, Any]) -> WorkflowRunInfo:
     return WorkflowRunInfo(
         id=int(data.get("id") or 0),
@@ -1049,6 +1057,7 @@ def _workflow_run_from_payload(data: Mapping[str, Any]) -> WorkflowRunInfo:
         head_sha=str(data.get("head_sha") or ""),
         html_url=str(data.get("html_url") or ""),
         run_attempt=int(data.get("run_attempt") or 1),
+        created_at=str(data.get("created_at") or ""),
     )
 
 
@@ -1206,6 +1215,7 @@ def _pr_file_from_payload(data: Mapping[str, Any]) -> PullRequestFileInfo:
     )
 
 
+# trace:v1 id=impl.github-pr-from-payload work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _pr_from_payload(repo: str, data: Mapping[str, Any]) -> PullRequestInfo:
     head = data.get("head") or {}
     base = data.get("base") or {}
@@ -1223,6 +1233,10 @@ def _pr_from_payload(repo: str, data: Mapping[str, Any]) -> PullRequestInfo:
         title=str(data.get("title") or ""),
         body=str(data.get("body") or ""),
         head_sha=str(head.get("sha") or "") if isinstance(head, Mapping) else "",
+        base_sha=str(base.get("sha") or "") if isinstance(base, Mapping) else "",
+        draft=bool(data.get("draft")),
+        mergeable=data.get("mergeable") if isinstance(data.get("mergeable"), bool) else None,
+        mergeable_state=str(data.get("mergeable_state") or ""),
     )
 
 

@@ -311,6 +311,11 @@ class Settings(BaseSettings):
     # failed comment on autolight#8 was re-run six days after its PR merged.
     # An outage worth recovering from is hours, not days.
     redispatch_window_hours: float = Field(24.0, alias="CARTER_OMP_REDISPATCH_WINDOW_HOURS")
+    # Periodic sweep of open bot-authored PRs. Webhooks miss merge conflicts
+    # (GitHub emits no event when the base branch advances) and can drop
+    # review/CI events; this catches conflicts, failing workflow runs, and
+    # unhandled review/issue comments on the bot's own PRs. 0 disables.
+    pr_watch_interval_seconds: float = Field(120.0, alias="CARTER_OMP_PR_WATCH_INTERVAL_SECONDS")
     # Retention for webhooks that never triggered anything. Every delivery is
     # stored with its full payload, including the ones the trigger policy drops
     # (label noise, workflow_run storms) — 32k rows and ~800 MB on the VPS.
@@ -364,7 +369,7 @@ class Settings(BaseSettings):
     # Bot logins (e.g. chatgpt-codex-connector) whose comments/reviews are
     # treated as authoritative directives without requiring an `@bot` mention.
     # Comma-separated; `@` prefix optional.
-    reviewer_bots_raw: str = Field("", alias="CARTER_OMP_REVIEWER_BOTS")
+    reviewer_bots_raw: str = Field("coderabbitai,sourcery-ai", alias="CARTER_OMP_REVIEWER_BOTS")
 
     # Question auto-close. When the bot answers an issue classified as
     # `question`, the comment is suffixed with a 👎-to-keep-open prompt and a

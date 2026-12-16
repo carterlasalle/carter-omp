@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import traceback
+import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from carter_omp import tasks
 from carter_omp.cancellation import clear_current_event, set_current_event
+from carter_omp.capabilities import POLICY_VERSION, capabilities_for
 from carter_omp.config import Settings
 from carter_omp.db import (
     CANCEL_REASON,
@@ -26,6 +31,8 @@ from carter_omp.db import (
 )
 from carter_omp.github_backend import GitHubBackend
 from carter_omp.github_client import GitHubError
+from carter_omp.github_events import TriggerContext
+from carter_omp.pr_followup import collect_pr_followup_work
 from carter_omp.sandbox import GitTransport, SandboxManager, _reap_slot
 from carter_omp.slot_pool import SlotPool
 
@@ -156,6 +163,7 @@ _SHARED_SIGNATURE_TASKS = frozenset(
         "triage_issue",
         "handle_release_ci",
         "handle_pr_conversation",
+        "handle_pr_followup",
         "handle_comment",
         "review_pr",
         "handle_review",
@@ -175,6 +183,8 @@ def _legacy_task_for(event: str, action: str, payload: Mapping[str, Any]) -> str
         return "triage_issue"
     if event == "workflow_run" and action == "completed":
         return "handle_release_ci"
+    if event == "pr_watch":
+        return "handle_pr_followup"
     if event == "issue_comment" and action == "created":
         issue = payload.get("issue") or {}
         return "handle_pr_conversation" if "pull_request" in issue else "handle_comment"
@@ -297,6 +307,11 @@ class WorkerPool:
         # a fresh start doesn't repeat the prune it just did inline above.
         if self.settings.events_retention_days > 0:
             self._workers.append(asyncio.create_task(self._retention_loop(), name="carter_omp-retention"))
+        # Own-PR maintenance sweep: catches conflicts (no webhook on base
+        # moves), failing workflow runs, and unhandled review/conversation
+        # comments. First pass runs shortly after startup.
+        if self.settings.pr_watch_interval_seconds > 0:
+            self._workers.append(asyncio.create_task(self._pr_watch_loop(), name="carter_omp-pr-watch"))
 
     async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None:
         """Halt the dispatcher, then drain (or kill) in-flight `_run_event` tasks.
@@ -412,6 +427,157 @@ class WorkerPool:
                     log.exception("event retention prune raised")
         except asyncio.CancelledError:
             raise
+
+    # trace:v1 id=impl.queue-pr-watch-loop work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    async def _pr_watch_loop(self) -> None:
+        """Periodically queue follow-up work for open bot-authored PRs.
+
+        The first pass runs soon after startup (5s, capped by the configured
+        interval) so existing PRs do not wait a full interval after a deploy or
+        restart. Sleep-first afterwards; cancellation is the only exit.
+        """
+        interval = self.settings.pr_watch_interval_seconds
+        log.info("pr watch loop online", extra={"interval": interval})
+        delay = min(interval, 5.0)
+        try:
+            while not self._stop.is_set():
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    return
+                except TimeoutError:
+                    pass
+                try:
+                    await self._watch_open_prs_once()
+                except Exception:
+                    log.exception("pr watch sweep raised")
+                delay = interval
+        except asyncio.CancelledError:
+            raise
+
+    # trace:v1 id=impl.queue-pr-watch-once work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    async def _watch_open_prs_once(self) -> int:
+        """Queue one idempotent follow-up event per open PR with pending work."""
+        rows = await asyncio.to_thread(self.db.list_active_pr_issues)
+        queued = 0
+        for row in rows:
+            if row.pr_number is None:
+                continue
+            try:
+                work = await collect_pr_followup_work(
+                    github=self.github,
+                    db=self.db,
+                    settings=self.settings,
+                    repo=row.repo,
+                    pr_number=row.pr_number,
+                    issue_key_value=row.key,
+                )
+            except Exception as exc:
+                log.warning(
+                    "pr watch collect failed",
+                    extra={"key": row.key, "pr": row.pr_number, "err": str(exc)[:200]},
+                )
+                continue
+            if work is None or not work.has_work:
+                continue
+            fingerprint = work.fingerprint()
+            digest = hashlib.sha1(f"{row.key}:{fingerprint}".encode()).hexdigest()[:24]
+            delivery_id = f"prwatch-{digest}"
+            existing = await asyncio.to_thread(self.db.get_event, delivery_id)
+            replacing_failed = False
+            if existing is not None:
+                if existing.state != "failed":
+                    continue
+                finished_at = await asyncio.to_thread(self.db.event_finished_at, delivery_id)
+                # Retry a failed watcher run only after a cooldown; otherwise a
+                # persistent agent failure would re-wake every sweep.
+                if finished_at is not None and finished_at > iso_seconds_ago(1800):
+                    continue
+                replacing_failed = True
+            items = work.item_keys()
+            reason = "pending " + ", ".join(f"{kind}:{key}" for kind, key in items[:4])
+            trigger = TriggerContext(
+                run_id=uuid.uuid4().hex,
+                delivery_id=delivery_id,
+                repository_id=0,
+                repository_full_name=row.repo,
+                installation_id=0,
+                actor_id=0,
+                actor_login=self.settings.bot_login,
+                actor_type="Bot",
+                event_type="pr_watch",
+                action="followup",
+                trigger_kind="pr_event",
+                trigger_object_id=None,
+                trigger_value=reason,
+                issue_number=None,
+                pull_request_number=row.pr_number,
+                capabilities=capabilities_for("handle_pr_followup"),
+                policy_version=POLICY_VERSION,
+                authorized_at=datetime.now(UTC),
+            )
+            payload = {
+                "action": "followup",
+                "repository": {"full_name": row.repo},
+                "pull_request": {
+                    "number": row.pr_number,
+                    "state": "open",
+                    "user": {"login": self.settings.bot_login},
+                },
+                "_carter_omp_task": "handle_pr_followup",
+                "_carter_omp_trigger": trigger.to_record(),
+            }
+            if replacing_failed:
+                inserted = await asyncio.to_thread(
+                    self.db.replace_event_if_state_in,
+                    delivery_id=delivery_id,
+                    event_type="pr_watch",
+                    repo=row.repo,
+                    issue_key=row.key,
+                    payload=payload,
+                    state="queued",
+                    allowed_existing_states=("failed",),
+                )
+            else:
+                inserted = await asyncio.to_thread(
+                    self.db.record_event,
+                    delivery_id=delivery_id,
+                    event_type="pr_watch",
+                    repo=row.repo,
+                    issue_key=row.key,
+                    payload=payload,
+                    state="queued",
+                )
+            if not inserted:
+                continue
+            await asyncio.to_thread(
+                self.db.record_run,
+                run_id=trigger.run_id,
+                delivery_id=delivery_id,
+                repo_id=0,
+                repo=row.repo,
+                issue_number=None,
+                pr_number=row.pr_number,
+                actor_id=0,
+                actor_login=self.settings.bot_login,
+                trigger_kind="pr_event",
+                trigger_object_id=None,
+                trigger_value=reason,
+                policy_version=POLICY_VERSION,
+                capabilities_json=json.dumps(sorted(c.value for c in trigger.capabilities)),
+                authorized_at=trigger.authorized_at.isoformat(),
+            )
+            queued += 1
+            log.info(
+                "pr watch queued",
+                extra={
+                    "key": row.key,
+                    "pr": row.pr_number,
+                    "items": len(items),
+                    "delivery": delivery_id,
+                },
+            )
+            self.wake()
+        return queued
 
     # trace:v1 id=impl.queue-redispatch-loop work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
     async def _redispatch_loop(self) -> None:

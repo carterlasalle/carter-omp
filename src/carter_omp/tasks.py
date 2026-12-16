@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -19,6 +20,12 @@ from carter_omp.github_client import (
     PullRequestInfo,
     RepoInfo,
     parse_issue_payload,
+)
+from carter_omp.pr_followup import (
+    PrFollowupWork,
+    attach_ci_failure_dossier,
+    collect_pr_followup_work,
+    is_bot_account,
 )
 from carter_omp.sandbox import GitTransport, SandboxManager
 from carter_omp.worker import DirectiveInfo, ReleaseTaskContext, TaskInputs, ThreadMessage, run_task
@@ -1164,6 +1171,169 @@ async def handle_pr_conversation(
     )
 
 
+# trace:v1 id=impl.tasks-pr-followup-number work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+def _pr_followup_number(payload: Mapping[str, Any]) -> int:
+    pr = payload.get("pull_request")
+    if isinstance(pr, Mapping):
+        number = pr.get("number")
+        if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+            return number
+    issue = payload.get("issue")
+    if isinstance(issue, Mapping) and "pull_request" in issue:
+        number = issue.get("number")
+        if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+            return number
+    run = payload.get("workflow_run")
+    if isinstance(run, Mapping):
+        pull_requests = run.get("pull_requests")
+        if isinstance(pull_requests, list):
+            for entry in pull_requests:
+                if isinstance(entry, Mapping):
+                    number = entry.get("number")
+                    if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+                        return number
+        match = re.match(r"^(?:refs/pull|pull)/(\d+)/", str(run.get("head_branch") or ""))
+        if match:
+            return int(match.group(1))
+    return 0
+
+
+# trace:v1 id=impl.tasks-pr-followup work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+async def handle_pr_followup(
+    *,
+    settings: Settings,
+    db: Database,
+    github: GitHubBackend,
+    sandbox: SandboxManager,
+    git_transport: GitTransport,
+    payload: Mapping[str, Any],
+    delivery_id: str,
+    attempts: int = 0,
+    slot_uid: int | None = None,
+) -> None:
+    """Handle review comments, CI failures, conflicts, and comments on our PR."""
+    repo_payload = payload.get("repository") or {}
+    repo_full = str(repo_payload.get("full_name") or "")
+    pr_number = _pr_followup_number(payload)
+    if not repo_full or pr_number <= 0:
+        _record_skip(db, delivery_id, "pr_followup_missing_repo_or_pr")
+        return
+    issue_row, pr_info = await _resolve_issue_row_for_pr(
+        db=db,
+        github=github,
+        repo_full=repo_full,
+        pr_number=pr_number,
+    )
+    if pr_info is None:
+        pr_info = await github.get_pull_request(repo_full, pr_number)
+    if pr_info.state.lower() != "open":
+        _record_skip(db, delivery_id, "pr_followup_pr_not_open")
+        return
+    if not is_bot_account(pr_info.author, settings.bot_login):
+        _record_skip(db, delivery_id, "pr_followup_not_bot_pr")
+        return
+    if issue_row is None:
+        existing_key = issue_key(repo_full, pr_number)
+        issue_row = db.get_issue(existing_key)
+        issue_key_value = issue_row.key if issue_row is not None else existing_key
+    else:
+        issue_key_value = issue_row.key
+    if issue_row is not None:
+        if issue_row.state in ("merged", "closed", "abandoned"):
+            _record_skip(db, delivery_id, "pr_followup_pr_finalized")
+            return
+        if issue_row.branch and issue_row.branch.startswith("review/pr-"):
+            _record_skip(db, delivery_id, "pr_followup_review_workspace")
+            return
+    work: PrFollowupWork | None = await collect_pr_followup_work(
+        github=github,
+        db=db,
+        settings=settings,
+        repo=repo_full,
+        pr_number=pr_number,
+        issue_key_value=issue_key_value,
+    )
+    if work is None or not work.has_work:
+        _record_skip(db, delivery_id, "pr_followup_no_pending_items")
+        return
+    await attach_ci_failure_dossier(work, github)
+    try:
+        repo = await github.get_repo(repo_full)
+    except GitHubError as exc:
+        log.warning("pr followup repo fetch failed", extra={"repo": repo_full, "err": str(exc)})
+        raise
+    issue_number = issue_row.number if issue_row is not None else pr_number
+    try:
+        issue = await github.get_issue(repo_full, issue_number)
+    except GitHubError as exc:
+        log.warning("pr followup issue fetch failed", extra={"repo": repo_full, "n": issue_number, "err": str(exc)})
+        raise
+    existing_branch = issue_row.branch if issue_row is not None and issue_row.branch else pr_info.head_ref
+    if not existing_branch:
+        _record_skip(db, delivery_id, "pr_followup_missing_branch")
+        return
+    workspace = await _run_workspace_op(
+        sandbox.ensure_workspace,
+        repo=repo.full_name,
+        number=issue_number,
+        title=issue.title,
+        clone_url=repo.clone_url,
+        default_branch=repo.default_branch,
+        existing_branch=existing_branch,
+        author_name=settings.resolved_author_name,
+        author_email=settings.git_author_email,
+        slot_uid=slot_uid,
+    )
+    if issue_row is None:
+        db.upsert_issue(
+            key=issue_key_value,
+            repo=repo_full,
+            number=pr_number,
+            state="opened",
+            branch=workspace.branch,
+            session_dir=str(workspace.session_dir),
+            pr_number=pr_number,
+        )
+    elif (
+        issue_row.branch != workspace.branch
+        or issue_row.pr_number != pr_number
+        or issue_row.session_dir != str(workspace.session_dir)
+    ):
+        db.upsert_issue(
+            key=issue_row.key,
+            repo=issue_row.repo,
+            number=issue_row.number,
+            state=issue_row.state,
+            branch=workspace.branch,
+            session_dir=str(workspace.session_dir),
+            pr_number=pr_number,
+        )
+    inputs = TaskInputs(
+        settings=settings,
+        db=db,
+        github=github,
+        git_transport=git_transport,
+        repo=repo,
+        issue=issue,
+        workspace=workspace,
+        delivery_id=delivery_id,
+        attempts=attempts,
+        slot_uid=slot_uid,
+        natives_cache=sandbox.natives_cache,
+        trigger=_trigger_from_payload(payload),
+    )
+    await run_task(
+        task_kind="handle_pr_followup",
+        inputs=inputs,
+        pr_number=pr_number,
+        pr=pr_info,
+        pr_followup=work,
+    )
+    latest = db.get_event(delivery_id)
+    if latest is None or latest.state != "failed":
+        db.mark_pr_followup_items_handled(issue_key_value, work.item_keys())
+
+
 async def cleanup_workspace(
     *,
     db: Database,
@@ -1198,6 +1368,7 @@ __all__ = [
     "handle_comment",
     "handle_release_ci",
     "handle_pr_conversation",
+    "handle_pr_followup",
     "handle_review",
     "review_pr",
     "triage_issue",

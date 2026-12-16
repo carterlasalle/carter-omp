@@ -31,7 +31,8 @@ CARTER_OMP_QUESTION_AUTOCLOSE_ENABLED=false
 | `CARTER_OMP_AUTO_ISSUE_TRIAGE` | `false` | When `true`, every opened/reopened issue auto-queues triage with no explicit trigger. Ambient behavior — keep `false` in production. Startup refuses `strict` + `true`. |
 | `CARTER_OMP_AUTO_PR_REVIEW` | `false` | When `true`, every opened/reopened/ready PR auto-queues a review. Ambient behavior — keep `false` in production. Startup refuses `strict` + `true`. |
 | `CARTER_OMP_AUTO_COMMENT_FOLLOWUPS` | `false` | When `true`, ordinary follow-up comments resume the session without a mention. Ambient behavior — keep `false` in production. Startup refuses `strict` + `true`. |
-| `CARTER_OMP_REVIEWER_BOTS` | empty | Comma-separated bot logins whose comments become authoritative directives without a mention. Empty (production default) means reviewer comments are untrusted context — act on them with `@carter-omp fix the review findings`. Only set this for a deliberate automation whose actor ID you trust. |
+| `CARTER_OMP_REVIEWER_BOTS` | `coderabbitai,sourcery-ai` | Comma-separated bot logins whose comments/reviews on the bot's own PRs trigger a follow-up without a mention. Foreign PRs still treat reviewer-bot text as untrusted context. Clear the value to disable reviewer-bot automation. |
+| `CARTER_OMP_PR_WATCH_INTERVAL_SECONDS` | `120` | Periodic own-PR sweep (seconds) that catches merge conflicts with the base branch, failing workflow runs, and unhandled review/conversation comments even when no webhook arrives. `0` disables the sweep. |
 | `CARTER_OMP_RELEASE_SENTINEL_ENABLED` | `false` | When `true`, `workflow_run.completed` events can start release-diagnosis runs on their own. Clearly dangerous opt-in — default `false`; release repair goes through explicit `@carter-omp release-fix` instead. |
 | `CARTER_OMP_QUESTION_AUTOCLOSE_ENABLED` | `false` | Keeps the question-autoclose machinery available. When enabled, starting the question workflow delegates permission for the later close action. Default `false`; never starts another model run. |
 
@@ -75,13 +76,33 @@ operator directive. Control commands answered without a model turn: `status`
 issue). Every other directive — including `review`, `resume`, and
 `release-fix` — starts a normal model run.
 
+## Own-PR maintenance
+<!-- trace:v1 id=doc.trigger-own-pr-maintenance work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0 -->
+
+The bot's **own** open PRs are maintained automatically without a human
+mention, scoped to the bot-authored PR and configured reviewers:
+
+- Reviewer bots (`CARTER_OMP_REVIEWER_BOTS`, default `coderabbitai,sourcery-ai`)
+  and authorized maintainers commenting on or reviewing the bot's PR queue
+  `handle_pr_followup`.
+- Failing `workflow_run.completed` events on a bot PR queue `handle_pr_followup`
+  with the failed job logs; PR `synchronize`/`opened` events do the same.
+- A periodic sweep checks every open bot-authored PR for merge conflicts,
+  failing workflow runs, and unhandled review comments, reviews, and normal
+  comments. This catches base-branch drift (GitHub sends no webhook for a
+  merge conflict caused by `main` moving) and any dropped webhook.
+- `handle_pr_followup` batches every pending item into one run: resolve
+  conflicts against `origin/<base>`, fix failing CI at the root, address
+  review/issue comments, push the PR branch, and post one summary comment.
+  Addressed items are ledgered so the same comment/run cannot re-trigger.
+
 ## What does NOT trigger
 
-Issue opened/reopened, PR opened/reopened/ready_for_review/synchronized,
-assigning a *human*, `unassigned`, unlabeled comments, review comments without
-mention, reviewer-bot comments, workflow runs — all `state=skipped`
-(`explicit_trigger_required`, `mention_required`, `assignee_not_bot`, etc.)
-with no model invocation.
+Issue opened/reopened, foreign PR opened/reopened/ready_for_review/synchronized,
+assigning a *human*, `unassigned`, unlabeled comments, foreign-PR comments
+without mention, unconfigured reviewer bots, unrelated workflow runs — all
+`state=skipped` (`explicit_trigger_required`, `mention_required`,
+`assignee_not_bot`, etc.) with no model invocation.
 
 ## Routing table
 
@@ -96,4 +117,8 @@ with no model invocation.
 | `pull_request.assigned` (bot assignee, authorized) | queue `review_pr` (or resume bot PR) |
 | `pull_request_review_comment.created` (mention, authorized) | queue `handle_review`/review-only |
 | `pull_request.closed` / `issues.closed` | deterministic cleanup, no model |
-| `workflow_run.completed` | skip (release repair via explicit `@carter-omp release-fix` only) |
+| `workflow_run.completed` | skip unless it is a failing run on the bot's own PR → `handle_pr_followup` (release repair still via explicit `@carter-omp release-fix` only) |
+| `issue_comment.created` / `pull_request_review_comment.created` on bot PR by reviewer bot or authorized maintainer | queue `handle_pr_followup` (mentions keep directive handling) |
+| `pull_request_review.submitted` on bot PR by reviewer bot or authorized maintainer | queue `handle_pr_followup` |
+| `pull_request.opened/reopened/synchronize/ready_for_review/edited` on bot PR | queue `handle_pr_followup` (no-op if nothing pending) |
+| own-PR periodic sweep | queue `handle_pr_followup` for conflicts, failing CI, and unhandled review/conversation items |

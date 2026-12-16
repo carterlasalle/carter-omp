@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 
 Decision = Literal["queue", "skip"]
 
-TriggerKind = Literal["label", "mention", "assign", "manual_cli"]
+TriggerKind = Literal["label", "mention", "assign", "manual_cli", "pr_event"]
 
 REPLAYABLE_SKIP_REASONS: frozenset[str] = frozenset()
 
@@ -570,6 +570,199 @@ def _pr_review_pr(
     )
 
 
+_OWN_PR_FAILURE_CONCLUSIONS: frozenset[str] = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
+
+
+# trace:v1 id=impl.own-pr-login-in-set work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+def _login_in_set(login: str | None, candidates: frozenset[str]) -> bool:
+    normalized = _normalize_bot_login(login)
+    return bool(normalized) and any(normalized == _normalize_bot_login(item) for item in candidates)
+
+
+# trace:v1 id=impl.own-pr-author work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+def _own_pr_author(payload: Mapping[str, Any], event_type: str) -> tuple[int, str] | None:
+    """Return `(pr_number, author_login)` for events carrying a PR object."""
+    if event_type in ("pull_request", "pull_request_review", "pull_request_review_comment"):
+        pr = payload.get("pull_request")
+        if not isinstance(pr, Mapping):
+            return None
+        number = pr.get("number")
+        user = pr.get("user")
+        login = user.get("login") if isinstance(user, Mapping) else None
+        if isinstance(number, int) and isinstance(login, str) and login:
+            return number, login
+        return None
+    if event_type == "issue_comment":
+        issue = payload.get("issue")
+        if not isinstance(issue, Mapping) or "pull_request" not in issue:
+            return None
+        number = issue.get("number")
+        user = issue.get("user")
+        login = user.get("login") if isinstance(user, Mapping) else None
+        if isinstance(number, int) and isinstance(login, str) and login:
+            return number, login
+    return None
+
+
+# trace:v1 id=impl.own-pr-workflow-pr-number work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+def _workflow_run_pr_number(run: Mapping[str, Any]) -> int | None:
+    pull_requests = run.get("pull_requests")
+    if isinstance(pull_requests, list):
+        for entry in pull_requests:
+            if isinstance(entry, Mapping):
+                number = entry.get("number")
+                if isinstance(number, int) and not isinstance(number, bool):
+                    return number
+    head_branch = str(run.get("head_branch") or "")
+    match = re.match(r"^(?:refs/pull|pull)/(\d+)/", head_branch)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+# trace:v1 id=impl.route-own-pr-followup work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+def _route_own_pr_event(
+    event_type: str,
+    payload: Mapping[str, Any],
+    *,
+    repo: str,
+    bot_login: str,
+    policy: TriggerPolicy,
+    maintainers: frozenset[str],
+    reviewer_bots: frozenset[str],
+    resolve_issue_from_pr: PrIssueResolver,
+    delivery_id: str,
+) -> RouteDecision | None:
+    """Route review/CI/conflict events on the bot's own PRs to `handle_pr_followup`.
+
+    Own-PR maintenance is trusted automation scoped to the bot's own open PRs:
+    reviewer bots (CodeRabbit/Sourcery/...), authorized maintainers, CI failures,
+    and merge-conflict updates may wake a run without a human mention. Anything
+    not clearly scoped to a bot-authored PR returns `None` so the strict
+    authorization path handles it unchanged.
+    """
+    action = str(payload.get("action") or "")
+    actor = _sender_actor(payload)
+    if actor is None:
+        return None
+    repo_id = _repository_id(payload)
+    installation_id = _installation_id(payload)
+
+    # trace:exempt reason=internal-detail
+    def _key(pr_number: int) -> str:
+        if resolve_issue_from_pr is not None:
+            resolved = resolve_issue_from_pr(repo, pr_number)
+            if resolved:
+                return resolved
+        return issue_key(repo, pr_number)
+
+    # trace:exempt reason=internal-detail
+    def _queue(
+        *,
+        pr_number: int,
+        reason: str,
+        trigger_object_id: int | None = None,
+    ) -> RouteDecision:
+        trigger = _build_trigger_context(
+            delivery_id=delivery_id,
+            repo=repo,
+            repo_id=repo_id,
+            installation_id=installation_id,
+            actor=actor,
+            event_type=event_type,
+            action=action,
+            trigger_kind="pr_event",
+            trigger_value=reason,
+            trigger_object_id=trigger_object_id,
+            issue_number=None,
+            pull_request_number=pr_number,
+            task="handle_pr_followup",
+        )
+        return RouteDecision(
+            "queue",
+            "handle_pr_followup",
+            repo,
+            _key(pr_number),
+            reason,
+            submitter=None,
+            trigger=trigger,
+        )
+
+    if event_type == "workflow_run":
+        if action != "completed":
+            return None
+        run = payload.get("workflow_run")
+        if not isinstance(run, Mapping):
+            return None
+        conclusion = str(run.get("conclusion") or "")
+        if conclusion not in _OWN_PR_FAILURE_CONCLUSIONS:
+            return None
+        pr_number = _workflow_run_pr_number(run)
+        if pr_number is None:
+            return None
+        raw_id = run.get("id")
+        return _queue(
+            pr_number=pr_number,
+            reason=f"workflow_run {run.get('name') or ''} {conclusion}",
+            trigger_object_id=raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None,
+        )
+
+    if event_type == "pull_request":
+        if action not in ("opened", "reopened", "synchronize", "ready_for_review", "edited"):
+            return None
+        target = _own_pr_author(payload, event_type)
+        if target is None:
+            return None
+        pr_number, pr_author = target
+        if not _login_matches_bot(pr_author, bot_login):
+            return None
+        return _queue(pr_number=pr_number, reason=f"pull_request.{action} on bot PR")
+
+    if event_type not in ("issue_comment", "pull_request_review_comment", "pull_request_review"):
+        return None
+    if event_type == "pull_request_review" and action != "submitted":
+        return None
+    if event_type != "pull_request_review" and action != "created":
+        return None
+    target = _own_pr_author(payload, event_type)
+    if target is None:
+        return None
+    pr_number, pr_author = target
+    if not _login_matches_bot(pr_author, bot_login):
+        return None
+    key = _key(pr_number)
+
+    obj: Mapping[str, Any]
+    if event_type == "pull_request_review":
+        raw_review = payload.get("review")
+        obj = raw_review if isinstance(raw_review, Mapping) else {}
+        if str(obj.get("state") or "").upper() == "APPROVED":
+            return RouteDecision("skip", None, repo, key, "own PR review approved")
+    else:
+        raw_comment = payload.get("comment")
+        obj = raw_comment if isinstance(raw_comment, Mapping) else {}
+    obj_user = obj.get("user")
+    obj_login = obj_user.get("login") if isinstance(obj_user, Mapping) else None
+    if _login_matches_bot(obj_login, bot_login):
+        return RouteDecision("skip", None, repo, key, "self comment")
+
+    reviewer_authorized = bool(_normalize_bot_login(actor.login)) and _login_in_set(actor.login, reviewer_bots)
+    human_authorized = actor.id in policy.authorized_user_ids or _login_in_set(actor.login, maintainers)
+    if not (reviewer_authorized or human_authorized):
+        return None
+    body = str(obj.get("body") or "")
+    if human_authorized and extract_mention(body, bot_login) is not None:
+        # Authorized mentions keep their existing directive/control-command
+        # handling (including `@bot stop` and `@bot status`).
+        return None
+    raw_id = obj.get("id")
+    return _queue(
+        pr_number=pr_number,
+        reason=f"{event_type}.{action} on bot PR",
+        trigger_object_id=raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None,
+    )
+
+
 # trace:v1 id=impl.route-authorized work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
 def route_authorized_event(
     event_type: str,
@@ -996,6 +1189,19 @@ def route(
             if resolved:
                 key = resolved
         return RouteDecision("queue", "cleanup_workspace", repo, key, reason)
+    own_pr_decision = _route_own_pr_event(
+        event_type,
+        payload,
+        repo=repo,
+        bot_login=bot_login,
+        policy=effective_policy,
+        maintainers=maintainers,
+        reviewer_bots=reviewer_bots,
+        resolve_issue_from_pr=resolve_issue_from_pr,
+        delivery_id=delivery_id,
+    )
+    if own_pr_decision is not None:
+        return own_pr_decision
     authz = authorize_event(
         event_type,
         payload,

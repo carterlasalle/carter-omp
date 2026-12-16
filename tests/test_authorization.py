@@ -382,6 +382,122 @@ def test_workflow_run_never_queues_in_strict() -> None:
     assert not d.should_queue
 
 
+def _bot_pr(number: int = 9) -> dict:
+    return {"number": number, "state": "open", "user": {"login": f"{BOT}[bot]", "type": "Bot"}}
+
+
+def test_own_pr_reviewer_bot_review_comment_queues_followup() -> None:
+    d = _route(
+        "pull_request_review_comment",
+        {
+            "action": "created",
+            "comment": {
+                "id": 3,
+                "body": "**High** stale symbols remain",
+                "user": {"login": "sourcery-ai[bot]", "type": "Bot"},
+            },
+            "pull_request": _bot_pr(),
+            "sender": _sender("sourcery-ai[bot]", 58596630, "Bot"),
+        },
+        reviewer_bots=frozenset({"sourcery-ai"}),
+    )
+    assert d.should_queue
+    assert d.task == "handle_pr_followup"
+    assert d.issue_key == "octo/widget#9"
+    assert d.submitter is None  # automation must bypass per-user submission limits
+    assert d.trigger is not None
+    assert d.trigger.trigger_kind == "pr_event"
+    assert d.trigger.pull_request_number == 9
+
+
+def test_own_pr_normal_comment_from_authorized_user_queues_followup() -> None:
+    d = _route(
+        "issue_comment",
+        {
+            "action": "created",
+            "comment": {"id": 7, "body": "please also cover the edge case", "user": {"login": "carterlasalle"}},
+            "issue": {**_bot_pr(), "pull_request": {"url": "x"}},
+            "sender": _sender("carterlasalle", OPERATOR_ID),
+        },
+    )
+    assert d.should_queue
+    assert d.task == "handle_pr_followup"
+    assert d.trigger is not None and d.trigger.trigger_kind == "pr_event"
+
+
+def test_own_pr_review_submitted_and_synchronize_queue_followup() -> None:
+    d = _route(
+        "pull_request_review",
+        {
+            "action": "submitted",
+            "review": {
+                "id": 30,
+                "state": "COMMENTED",
+                "body": "Hey - I've found 2 issues",
+                "user": {"login": "sourcery-ai[bot]", "type": "Bot"},
+            },
+            "pull_request": _bot_pr(),
+            "sender": _sender("sourcery-ai[bot]", 58596630, "Bot"),
+        },
+        reviewer_bots=frozenset({"sourcery-ai"}),
+    )
+    assert d.should_queue and d.task == "handle_pr_followup"
+
+    sync = _route(
+        "pull_request",
+        {
+            "action": "synchronize",
+            "pull_request": _bot_pr(),
+            "sender": _sender(f"{BOT}[bot]", 333182976, "Bot"),
+        },
+    )
+    assert sync.should_queue and sync.task == "handle_pr_followup"
+
+
+def test_own_pr_failed_workflow_queues_followup() -> None:
+    d = _route(
+        "workflow_run",
+        {
+            "action": "completed",
+            "workflow_run": {
+                "id": 100,
+                "name": "CI",
+                "conclusion": "failure",
+                "pull_requests": [{"number": 9}],
+            },
+            "sender": _sender(f"{BOT}[bot]", 333182976, "Bot"),
+        },
+    )
+    assert d.should_queue
+    assert d.task == "handle_pr_followup"
+    assert d.issue_key == "octo/widget#9"
+
+
+def test_own_pr_self_comment_skips_and_foreign_pr_bot_stays_ignored() -> None:
+    self_comment = _route(
+        "issue_comment",
+        {
+            "action": "created",
+            "comment": {"id": 7, "body": "done", "user": {"login": f"{BOT}[bot]", "type": "Bot"}},
+            "issue": {**_bot_pr(), "pull_request": {"url": "x"}},
+            "sender": _sender(f"{BOT}[bot]", 333182976, "Bot"),
+        },
+    )
+    assert not self_comment.should_queue
+
+    foreign = _route(
+        "pull_request_review_comment",
+        {
+            "action": "created",
+            "comment": {"id": 3, "body": "nit", "user": {"login": "sourcery-ai[bot]", "type": "Bot"}},
+            "pull_request": {"number": 9, "user": {"login": "alice", "type": "User"}},
+            "sender": _sender("sourcery-ai[bot]", 58596630, "Bot"),
+        },
+        reviewer_bots=frozenset({"sourcery-ai"}),
+    )
+    assert not foreign.should_queue
+
+
 def test_trigger_context_roundtrip() -> None:
     from carter_omp.github_events import TriggerContext
 

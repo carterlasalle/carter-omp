@@ -471,6 +471,18 @@ CREATE TABLE IF NOT EXISTS assessment_revisions (
 );
 CREATE INDEX IF NOT EXISTS assessment_revisions_issue ON assessment_revisions(issue_key, ts);
 
+-- Items already addressed on the bot's own PRs (review comments, reviews,
+-- issue comments, failing workflow runs, merge conflicts). The own-PR watcher
+-- and webhook router collect only unhandled items, so the same comment or
+-- failed run cannot trigger a fresh model run on every sweep.
+CREATE TABLE IF NOT EXISTS pr_followup_items (
+  issue_key   TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  item_key    TEXT NOT NULL,
+  handled_at  TEXT NOT NULL,
+  PRIMARY KEY (issue_key, kind, item_key)
+);
+
 CREATE TABLE IF NOT EXISTS solution_entries (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   trigger_desc TEXT NOT NULL,
@@ -1295,6 +1307,16 @@ class Database:
             for r in rows
         ]
 
+    # trace:v1 id=impl.db-event-finished-at work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def event_finished_at(self, delivery_id: str) -> str | None:
+        """Return when an event settled, for watcher retry cooldowns."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT finished_at FROM events WHERE delivery_id=?",
+                (delivery_id,),
+            ).fetchone()
+        return str(row["finished_at"]) if row is not None and row["finished_at"] else None
+
     def get_event(self, delivery_id: str) -> EventRow | None:
         with self._lock:
             row = self._conn.execute(
@@ -1669,6 +1691,63 @@ class Database:
             )
             for r in rows
         ]
+
+    # trace:v1 id=impl.db-list-active-pr-issues work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def list_active_pr_issues(self, *, limit: int = 200) -> list[IssueRow]:
+        """Open bot-authored PRs mapped from live issue rows (own-PR watcher)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT key, repo, number, branch, session_dir, pr_number, state, classification, updated_at
+                FROM issues
+                WHERE pr_number IS NOT NULL
+                  AND state NOT IN ('merged', 'closed', 'abandoned')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            IssueRow(
+                key=r["key"],
+                repo=r["repo"],
+                number=int(r["number"]),
+                branch=r["branch"],
+                session_dir=r["session_dir"],
+                pr_number=int(r["pr_number"]) if r["pr_number"] is not None else None,
+                state=r["state"],
+                updated_at=r["updated_at"],
+                classification=r["classification"],
+            )
+            for r in rows
+        ]
+
+    # trace:v1 id=impl.db-pr-followup-handled-keys work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def pr_followup_handled_keys(self, issue_key: str) -> set[tuple[str, str]]:
+        """Return `(kind, item_key)` pairs already addressed for this PR."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT kind, item_key FROM pr_followup_items WHERE issue_key=?",
+                (issue_key,),
+            ).fetchall()
+        return {(str(r["kind"]), str(r["item_key"])) for r in rows}
+
+    # trace:v1 id=impl.db-mark-pr-followup-items-handled work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def mark_pr_followup_items_handled(self, issue_key: str, items: Iterable[tuple[str, str]]) -> None:
+        """Record PR follow-up items as addressed (idempotent)."""
+        now = _utcnow()
+        rows = [(issue_key, kind, key, now) for kind, key in items]
+        if not rows:
+            return
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO pr_followup_items (issue_key, kind, item_key, handled_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(issue_key, kind, item_key) DO NOTHING
+                """,
+                rows,
+            )
 
     def processed_issue_keys(self, keys: Iterable[str]) -> set[str]:
         """Return the subset of `keys` that have a row in the `issues` table.

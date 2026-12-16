@@ -50,6 +50,7 @@ from carter_omp.host_tools import AbortController, ReleaseToolContext, ToolBindi
 from carter_omp.issue_index import duplicate_candidates
 from carter_omp.natives_cache import NativesCache
 from carter_omp.natives_cache import compute_key as natives_compute_key
+from carter_omp.pr_followup import PrFollowupWork
 from carter_omp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
 
 log = logging.getLogger(__name__)
@@ -531,7 +532,7 @@ def _terminal_action_reached(*, task_kind: str, tools_called: set[str]) -> bool:
         return bool(tools_called & _TERMINAL_REVIEW_TOOLS)
     if task_kind == "handle_release_ci":
         return bool(tools_called & _TERMINAL_RELEASE_TOOLS)
-    if task_kind == "handle_comment":
+    if task_kind in ("handle_comment", "handle_pr_followup"):
         return bool(tools_called & _TERMINAL_COMMENT_TOOLS)
     if task_kind == "triage_issue":
         return bool(tools_called & _TERMINAL_TRIAGE_TOOLS)
@@ -553,7 +554,7 @@ def _needs_completion_reminder(
         return not (tools_called & _TERMINAL_REVIEW_TOOLS)
     if task_kind == "handle_release_ci":
         return not (tools_called & _TERMINAL_RELEASE_TOOLS)
-    if task_kind == "handle_comment":
+    if task_kind in ("handle_comment", "handle_pr_followup"):
         return not (tools_called & _TERMINAL_COMMENT_TOOLS)
     if task_kind != "triage_issue":
         return False
@@ -675,7 +676,7 @@ def _drive_turn(
                     issue=inputs.issue,
                     workspace=inputs.workspace,
                 )
-            elif task_kind == "handle_comment":
+            elif task_kind in ("handle_comment", "handle_pr_followup"):
                 assert inputs.issue is not None
                 reminder = persona.comment_completion_reminder(
                     repo=inputs.repo,
@@ -947,6 +948,7 @@ def _build_prompt(
     pr: PullRequestInfo | None = None,
     directive: DirectiveInfo | None = None,
     thread: tuple[ThreadMessage, ...] = (),
+    pr_followup: PrFollowupWork | None = None,
     resuming: bool = False,
 ) -> str:
     if task_kind == "handle_release_ci":
@@ -1007,6 +1009,19 @@ def _build_prompt(
             pr_status=pr_status,
             pr_number=pr_number,
             thread=thread,
+        )
+    if task_kind == "handle_pr_followup":
+        assert pr_followup is not None
+        return persona.followup_pr(
+            repo=inputs.repo,
+            pr=pr_followup.pr,
+            workspace=inputs.workspace,
+            conflict=bool(pr_followup.conflict_key),
+            review_comments=list(pr_followup.review_comments),
+            reviews=list(pr_followup.reviews),
+            comments=list(pr_followup.comments),
+            ci_failures=list(pr_followup.ci_failures),
+            ci_errors=list(pr_followup.ci_errors),
         )
     if task_kind == "handle_review":
         assert review_payload is not None
@@ -1648,6 +1663,7 @@ async def run_task(
     pr: PullRequestInfo | None = None,
     directive: DirectiveInfo | None = None,
     thread: tuple[ThreadMessage, ...] = (),
+    pr_followup: PrFollowupWork | None = None,
 ) -> str | None:
     """Async wrapper that runs the synchronous RPC driver on a worker thread."""
     review_mode = task_kind == "review_pr" or inputs.workspace.branch.startswith("review/pr-")
@@ -1712,6 +1728,7 @@ async def run_task(
         pr=pr,
         directive=directive,
         thread=thread,
+        pr_followup=pr_followup,
         resuming=resuming,
     )
     if not resuming:

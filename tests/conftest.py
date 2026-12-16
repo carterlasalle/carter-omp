@@ -107,6 +107,9 @@ def _baseline_env(tmp_path: Path) -> dict[str, str]:
         # spin connect-retries against the .invalid proxy URL inside server
         # tests. Tests that want it construct IssueIndexSync directly.
         "CARTER_OMP_ISSUE_INDEX_SYNC_SECONDS": "0",
+        # Same for the own-PR watcher: no GitHub calls in unit tests unless a
+        # test enables it explicitly.
+        "CARTER_OMP_PR_WATCH_INTERVAL_SECONDS": "0",
     }
 
 

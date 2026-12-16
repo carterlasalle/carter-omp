@@ -12,11 +12,12 @@ Every original robomp trigger/tool/workflow and its carter-omp replacement.
 | `issues.opened` → auto triage | intentionally disabled by default; index only (`explicit_trigger_required`). Carter label/mention bootstraps triage |
 | `issues.reopened` → auto re-triage | intentionally disabled; same as opened |
 | random `issue_comment` → `handle_comment` | gated: authorized mention only, else skip |
-| reviewer-bot comment → implicit directive | intentionally disabled in strict mode; review text is untrusted context, Carter mention authorizes |
-| `pull_request.opened/reopened/ready_for_review` → auto review | intentionally disabled; index only. Authorized label/mention queues `review_pr` |
-| random PR conversation comment | skip; authorized mention on bot PR resumes, on foreign PR reviews only |
-| `pull_request_review_comment` on bot PR | gated: authorized mention resumes; otherwise index-only |
-| `workflow_run.completed` → release sentinel | default off; explicit `@carter-omp release-fix` or authorized release label only |
+| reviewer-bot comment → implicit directive | foreign PRs: strict context only (Carter mention authorizes). Own bot PRs: configured reviewer bots (`coderabbitai,sourcery-ai`) trigger `handle_pr_followup` |
+| `pull_request.opened/reopened/ready_for_review` → auto review | foreign PRs: intentionally disabled; index only. Own bot PRs: follow-up no-op/repair |
+| random PR conversation comment | foreign PR: skip; authorized mention reviews/resumes. Own bot PR: authorized maintainer comments trigger follow-up comments; own-PR sweep catches missed items |
+| `pull_request_review_comment` on bot PR | authorized mentions keep directive handling; reviewer bots / authorized maintainers trigger `handle_pr_followup`; own-PR sweep catches dropped events |
+| `workflow_run.completed` → release sentinel | release sentinel default off; failing workflow runs on own bot PRs trigger `handle_pr_followup` |
+| merge conflict with base | own-PR sweep queues `handle_pr_followup` (conflict resolution + push) |
 | `issues.closed` / `pull_request.closed` | preserved: deterministic cleanup, no model |
 | `/replay` any inactive event | gated: done/failed authorized events only; skipped stays unauthorized |
 

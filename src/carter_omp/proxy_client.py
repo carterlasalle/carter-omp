@@ -675,6 +675,7 @@ class ProxyGitTransport:
 # ---------- payload helpers ----------
 
 
+# trace:v1 id=impl.proxy-workflow-run-from work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _workflow_run_from(data: Any) -> WorkflowRunInfo:
     if not isinstance(data, dict):
         raise GitHubError(500, "proxy returned malformed workflow run payload")
@@ -688,6 +689,7 @@ def _workflow_run_from(data: Any) -> WorkflowRunInfo:
         head_sha=str(data.get("head_sha") or ""),
         html_url=str(data.get("html_url") or ""),
         run_attempt=int(data.get("run_attempt") or 1),
+        created_at=str(data.get("created_at") or ""),
     )
 
 
@@ -847,6 +849,7 @@ def _pr_file_from(data: Any) -> PullRequestFileInfo:
     )
 
 
+# trace:v1 id=impl.proxy-pr-from work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _pr_from(data: Any) -> PullRequestInfo:
     if not isinstance(data, dict):
         raise GitHubError(500, "proxy returned malformed pr payload")
@@ -862,6 +865,10 @@ def _pr_from(data: Any) -> PullRequestInfo:
         title=str(data.get("title") or ""),
         body=str(data.get("body") or ""),
         head_sha=str(data.get("head_sha") or ""),
+        base_sha=str(data.get("base_sha") or ""),
+        draft=bool(data.get("draft")),
+        mergeable=data.get("mergeable") if isinstance(data.get("mergeable"), bool) else None,
+        mergeable_state=str(data.get("mergeable_state") or ""),
     )
 
 

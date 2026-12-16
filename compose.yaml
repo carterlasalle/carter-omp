@@ -79,7 +79,8 @@ services:
       CARTER_OMP_MAINTAINER_LOGINS: ${CARTER_OMP_MAINTAINER_LOGINS:-}
       # Bot logins (e.g. chatgpt-codex-connector) whose comments/reviews count
       # as authoritative directives without requiring an `@bot` mention.
-      CARTER_OMP_REVIEWER_BOTS: ${CARTER_OMP_REVIEWER_BOTS:-}
+      CARTER_OMP_REVIEWER_BOTS: ${CARTER_OMP_REVIEWER_BOTS:-coderabbitai,sourcery-ai}
+      CARTER_OMP_PR_WATCH_INTERVAL_SECONDS: ${CARTER_OMP_PR_WATCH_INTERVAL_SECONDS:-120}
       # Destination for harness-friction reports filed by `report_pain_point`.
       # Empty disables the tool.
       CARTER_OMP_SELF_REPORT_REPO: ${CARTER_OMP_SELF_REPORT_REPO:-carterlasalle/carter-omp}
