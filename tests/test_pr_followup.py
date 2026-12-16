@@ -156,7 +156,10 @@ class _FollowupGitHub(FakeGitHub):
         del repo, pr_number
         return self.queue_entry
 
-    async def merge_pull_request(self, repo: str, number: int, *, head_sha: str) -> MergeResultInfo:
+    async def merge_pull_request(
+        self, repo: str, number: int, *, head_sha: str, merge_method: str | None = None
+    ) -> MergeResultInfo:
+        del merge_method
         self.merged.append((repo, number, head_sha))
         return MergeResultInfo(merged=True, message="Merged", sha=head_sha)
 
@@ -349,10 +352,15 @@ def test_persona_followup_pr_renders_all_sections(settings: Settings, tmp_path: 
     assert "Normal comment body" in prompt
     assert "FAILED test_foo" in prompt
     assert "NEVER call `gh_open_pr`" in prompt
+    assert "gh_reply_review_comment" in prompt
+    assert "gh_resolve_review_thread" in prompt
+    assert "id 20" in prompt
 
 
 def test_worker_terminal_action_treats_pr_followup_like_comment() -> None:
     assert worker._terminal_action_reached(task_kind="handle_pr_followup", tools_called={"gh_post_comment"})
+    assert worker._terminal_action_reached(task_kind="handle_pr_followup", tools_called={"gh_reply_review_comment"})
+    assert worker._terminal_action_reached(task_kind="handle_pr_followup", tools_called={"gh_resolve_review_thread"})
     assert not worker._terminal_action_reached(task_kind="handle_pr_followup", tools_called={"gh_push_branch"})
 
 
@@ -518,11 +526,8 @@ async def test_pr_watch_once_queues_idempotent_followup_event(db: Database, sett
     assert len(db.list_events(limit=5)) == 2
 
 
-
 @pytest.mark.asyncio
-async def test_feedback_batches_humans_filters_bots_and_tracks_edits(
-    db: Database, settings: Settings
-) -> None:
+async def test_feedback_batches_humans_filters_bots_and_tracks_edits(db: Database, settings: Settings) -> None:
     settings.reviewer_bots_raw = "coderabbitai,sourcery-ai"
     settings.pr_feedback_batch_seconds = 120
     now = datetime(2026, 1, 10, tzinfo=UTC)
@@ -576,9 +581,7 @@ async def test_feedback_batches_humans_filters_bots_and_tracks_edits(
 
 
 @pytest.mark.asyncio
-async def test_resolved_review_thread_comments_only_requeue_when_edited(
-    db: Database, settings: Settings
-) -> None:
+async def test_resolved_review_thread_comments_only_requeue_when_edited(db: Database, settings: Settings) -> None:
     settings.reviewer_bots_raw = "sourcery-ai"
     thread = ReviewThreadInfo(
         "T1",
@@ -615,33 +618,58 @@ async def test_ci_signature_debounces_and_changes_with_head(db: Database, settin
         check_runs=[CheckRunInfo(1, "test", "completed", "failure", "u")],
     )
     first = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0,
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0,
     )
     assert first is not None and first.ci_key is None
     ready = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(seconds=61),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(seconds=61),
     )
     assert ready is not None and ready.ci_key and ready.ci_signature
     sig1 = ready.ci_signature
     db.mark_pr_followup_items_handled("octo/widget#42", [("ci", ready.ci_key or "")])
     same = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(seconds=122),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(seconds=122),
     )
     assert same is not None and same.ci_key is None
 
     gh.pr = _pr(head_sha="def456")
     gh.check_runs = [CheckRunInfo(2, "test", "completed", "failure", "u")]
     new_head = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(seconds=183),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(seconds=183),
     )
     assert new_head is not None and new_head.ci_key is None  # new debounce timer
     new_ready = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(seconds=244),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(seconds=244),
     )
     assert new_ready is not None and new_ready.ci_key and new_ready.ci_signature != sig1
 
@@ -671,9 +699,7 @@ async def test_conflict_and_behind_dispatch_once_per_head(db: Database, settings
 
 
 @pytest.mark.asyncio
-async def test_missing_required_check_waits_grace_and_dispatches_once(
-    db: Database, settings: Settings
-) -> None:
+async def test_missing_required_check_waits_grace_and_dispatches_once(db: Database, settings: Settings) -> None:
     settings.pr_missing_check_seconds = 300
     t0 = datetime(2026, 1, 10, tzinfo=UTC)
     gh = _FollowupGitHub(
@@ -682,20 +708,35 @@ async def test_missing_required_check_waits_grace_and_dispatches_once(
         check_runs=[CheckRunInfo(1, "test", "completed", "success", "u")],
     )
     first = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0,
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0,
     )
     assert first is not None and first.missing_key is None
     ready = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(seconds=301),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(seconds=301),
     )
     assert ready is not None and ready.missing_key == "abc123:lint"
     assert ready.missing_checks == ["lint"]
     db.mark_pr_followup_items_handled("octo/widget#42", [("missing_check", ready.missing_key or "")])
     again = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(seconds=602),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(seconds=602),
     )
     assert again is not None and again.missing_key is None
 
@@ -707,13 +748,22 @@ async def test_open_thread_reminder_backoff_doubles_and_caps(db: Database, setti
     t0 = datetime(2026, 1, 10, 12, tzinfo=UTC)
     created = (t0 - timedelta(hours=13)).isoformat()
     thread = ReviewThreadInfo(
-        "T1", False, False, "a.py", 1,
+        "T1",
+        False,
+        False,
+        "a.py",
+        1,
         (ReviewThreadCommentInfo(9, "rev", "please fix", "a.py", 1, created, created),),
     )
     gh = _FollowupGitHub(pr=_pr(), threads=[thread])
     work = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0,
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0,
     )
     assert work is not None and len(work.open_threads) == 1
     assert work.open_threads[0].item_key == "T1:0"
@@ -721,13 +771,23 @@ async def test_open_thread_reminder_backoff_doubles_and_caps(db: Database, setti
     await record_thread_nudges(db, work, now=t0)
 
     too_soon = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(hours=12),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(hours=12),
     )
     assert too_soon is not None and too_soon.open_threads == []
     second = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(hours=25),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(hours=25),
     )
     assert second is not None and [n.item_key for n in second.open_threads] == ["T1:1"]
 
@@ -762,13 +822,22 @@ async def test_merge_ready_requires_approval_at_head_green_checks_and_no_threads
     recent = (now - timedelta(minutes=30)).isoformat()
     gh.threads = [
         ReviewThreadInfo(
-            "T1", False, False, "a.py", 1,
+            "T1",
+            False,
+            False,
+            "a.py",
+            1,
             (ReviewThreadCommentInfo(9, "rev", "fix", "a.py", 1, recent, recent),),
         )
     ]
     blocked = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#44", now=now,
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#44",
+        now=now,
     )
     assert blocked is not None
     assert blocked.open_threads == [] and blocked.merge_ready_key is None
@@ -784,8 +853,13 @@ async def test_merge_queue_enter_remove_and_reapproval_guard(db: Database, setti
         queue_entry=MergeQueueEntryInfo("QUEUED", 2),
     )
     entered = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0,
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0,
     )
     assert entered is not None and entered.queue_entered_key == "abc123:main"
     assert entered.merge_ready_key is None
@@ -793,24 +867,39 @@ async def test_merge_queue_enter_remove_and_reapproval_guard(db: Database, setti
 
     gh.queue_entry = None
     removed = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(minutes=5),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(minutes=5),
     )
     assert removed is not None and removed.queue_removed_key
     assert removed.merge_ready_key is None
     db.mark_pr_followup_items_handled("octo/widget#42", [("queue_removed", removed.queue_removed_key or "")])
 
     still_blocked = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(minutes=10),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(minutes=10),
     )
     assert still_blocked is not None and still_blocked.merge_ready_key is None
 
     # A fresh human approval after the removal re-enables merge-ready.
     gh.reviews = [PullRequestReviewInfo(32, "alice", "ok", "APPROVED", "2026-01-10T13:00:00Z", "abc123")]
     reapproved = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", now=t0 + timedelta(hours=2),
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=t0 + timedelta(hours=2),
     )
     assert reapproved is not None and reapproved.merge_ready_key == "abc123:main"
 
@@ -820,8 +909,12 @@ async def test_watcher_resnapshots_merge_ready_before_dispatch(
     db: Database, settings: Settings, tmp_path: Path
 ) -> None:
     db.upsert_issue(
-        key="octo/widget#42", repo="octo/widget", number=42, state="opened",
-        branch="carter-omp/abc12345/fix-it", pr_number=9,
+        key="octo/widget#42",
+        repo="octo/widget",
+        number=42,
+        state="opened",
+        branch="carter-omp/abc12345/fix-it",
+        pr_number=9,
     )
 
     class _FlipThreads(_FollowupGitHub):
@@ -835,7 +928,11 @@ async def test_watcher_resnapshots_merge_ready_before_dispatch(
             now = datetime.now(UTC).isoformat()
             return [
                 ReviewThreadInfo(
-                    "T1", False, False, "a.py", 1,
+                    "T1",
+                    False,
+                    False,
+                    "a.py",
+                    1,
                     (ReviewThreadCommentInfo(9, "rev", "fix", "a.py", 1, now, now),),
                 )
             ]
@@ -849,8 +946,12 @@ async def test_watcher_resnapshots_merge_ready_before_dispatch(
         natives_cache=None, reclaim_workspace_caches=lambda **kwargs: False, reclaim_all_caches=lambda: 0
     )
     pool = WorkerPool(
-        settings=settings, db=db, github=gh, sandbox=sandbox,
-        git_transport=LocalGitTransport(token=None), slot_pool=SlotPool(),
+        settings=settings,
+        db=db,
+        github=gh,
+        sandbox=sandbox,
+        git_transport=LocalGitTransport(token=None),
+        slot_pool=SlotPool(),
     )
     assert await pool._watch_open_prs_once() == 0  # noqa: SLF001
     assert gh.calls == 2
@@ -869,13 +970,23 @@ async def test_collect_honors_dispatch_claims_per_delivery(db: Database, setting
     )
     assert watcher is not None and watcher.review_comments == []
     owner = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", delivery_id="delivery-old",
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        delivery_id="delivery-old",
     )
     assert owner is not None and [c.id for c in owner.review_comments] == [20]
     other = await collect_pr_followup_work(
-        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
-        issue_key_value="octo/widget#42", delivery_id="delivery-new",
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        delivery_id="delivery-new",
     )
     assert other is not None and other.review_comments == []
 
@@ -886,8 +997,12 @@ async def test_handle_pr_followup_finalizes_completed_crash_recovery_without_rer
 ) -> None:
     settings.reviewer_bots_raw = "sourcery-ai"
     db.upsert_issue(
-        key="octo/widget#9", repo="octo/widget", number=9, state="opened",
-        branch="carter-omp/abc12345/fix-it", pr_number=9,
+        key="octo/widget#9",
+        repo="octo/widget",
+        number=9,
+        state="opened",
+        branch="carter-omp/abc12345/fix-it",
+        pr_number=9,
     )
     gh = _FollowupGitHub(
         pr=_pr(),
@@ -935,8 +1050,12 @@ async def test_handle_pr_followup_resumes_claimed_mid_turn_crash(
 ) -> None:
     settings.reviewer_bots_raw = "sourcery-ai"
     db.upsert_issue(
-        key="octo/widget#9", repo="octo/widget", number=9, state="opened",
-        branch="carter-omp/abc12345/fix-it", pr_number=9,
+        key="octo/widget#9",
+        repo="octo/widget",
+        number=9,
+        state="opened",
+        branch="carter-omp/abc12345/fix-it",
+        pr_number=9,
     )
     gh = _FollowupGitHub(
         pr=_pr(),

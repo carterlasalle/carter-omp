@@ -11,6 +11,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -38,6 +39,16 @@ from carter_omp.slot_pool import SlotPool
 
 log = logging.getLogger(__name__)
 _DISPATCH_TASK_NAME = "carter_omp-dispatch"
+
+
+# trace:exempt reason=internal-detail
+@dataclass(frozen=True, slots=True)
+class _SlotLease:
+    """A concurrency slot held across one event's dispatch and cleanup."""
+
+    slot_uid: int | None = None
+    semaphore: asyncio.Semaphore | None = None
+
 
 # Deterministic control commands: handled without running another model turn.
 # `stop` cancels via the cancellation channel; `status` answers from the DB.
@@ -264,6 +275,58 @@ class WorkerPool:
         if self._slot_pool is None:
             return
         await asyncio.gather(*(asyncio.to_thread(_reap_slot, uid) for uid in self._slot_pool.slot_uids))
+
+    # trace:exempt reason=internal-detail
+    async def _acquire_slot(self) -> _SlotLease:
+        if self._slot_pool is not None:
+            return _SlotLease(slot_uid=await self._slot_pool.acquire())
+        if self._semaphore is not None:
+            await self._semaphore.acquire()
+            return _SlotLease(semaphore=self._semaphore)
+        return _SlotLease()
+
+    # trace:v1 id=impl.queue-slot-wait work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    async def _acquire_slot_for_dispatch(self) -> _SlotLease | None:
+        """Wait for a slot, giving up promptly when the pool is stopping."""
+        if self._slot_pool is None and self._semaphore is None:
+            return _SlotLease()
+        if self._stop.is_set():
+            return None
+        acquire_task = asyncio.create_task(self._acquire_slot())
+        stop_task = asyncio.create_task(self._stop.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {acquire_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if acquire_task in done:
+                lease = acquire_task.result()
+                if self._stop.is_set():
+                    await self._release_slot(lease)
+                    return None
+                return lease
+            return None
+        finally:
+            if not acquire_task.done():
+                acquire_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await acquire_task
+            if not stop_task.done():
+                stop_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await stop_task
+
+    # trace:exempt reason=internal-detail
+    async def _release_slot(self, lease: _SlotLease, *, reap: bool = False) -> None:
+        if self._slot_pool is not None and lease.slot_uid is not None:
+            try:
+                if reap:
+                    await asyncio.to_thread(_reap_slot, lease.slot_uid)
+            finally:
+                self._slot_pool.release(lease.slot_uid)
+            return
+        if lease.semaphore is not None:
+            lease.semaphore.release()
 
     # trace:v1 id=impl.queue-pool-start work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
     async def start(self) -> None:
@@ -503,11 +566,7 @@ class WorkerPool:
                         extra={"key": row.key, "pr": row.pr_number, "err": str(exc)[:200]},
                     )
                     continue
-                if (
-                    fresh is None
-                    or fresh.fingerprint() != work.fingerprint()
-                    or not fresh.merge_ready_key
-                ):
+                if fresh is None or fresh.fingerprint() != work.fingerprint() or not fresh.merge_ready_key:
                     continue
                 work = fresh
             fingerprint = work.fingerprint()
@@ -741,25 +800,38 @@ class WorkerPool:
             self.wake()
         return redispatched
 
+    # trace:v1 id=impl.queue-dispatch-loop work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
     async def _dispatch_loop(self) -> None:
         log.info("dispatch loop online")
         try:
             while not self._stop.is_set():
+                lease = await self._acquire_slot_for_dispatch()
+                if lease is None:
+                    break
+                if self._stop.is_set():
+                    await self._release_slot(lease)
+                    break
                 row = await self._claim_next_unique()
                 if self._stop.is_set():
                     if row is not None:
                         self.db.mark_event_for_resume(row.delivery_id)
                         await self._release(row)
+                    await self._release_slot(lease)
                     break
                 if row is None:
+                    await self._release_slot(lease)
                     self._wakeup.clear()
                     try:
                         await asyncio.wait_for(self._wakeup.wait(), timeout=10.0)
                     except TimeoutError:
                         pass
                     continue
-                # Schedule the task; the slot pool caps concurrent execution.
-                task = asyncio.create_task(self._run_event(row), name=f"carter_omp-event-{row.delivery_id[:8]}")
+                # A slot is held before the claim, so events waiting for
+                # capacity stay queued without a started_at timestamp.
+                task = asyncio.create_task(
+                    self._run_event(row, lease=lease),
+                    name=f"carter_omp-event-{row.delivery_id[:8]}",
+                )
                 self._inflight_tasks[task] = row.delivery_id
                 task.add_done_callback(lambda t: self._inflight_tasks.pop(t, None))
         except asyncio.CancelledError:
@@ -829,20 +901,13 @@ class WorkerPool:
         return True
 
     # trace:v1 id=impl.queue-run-event work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
-    async def _run_event(self, row: EventRow) -> None:
+    async def _run_event(self, row: EventRow, *, lease: _SlotLease | None = None) -> None:
         token = set_current_event(self, row.delivery_id)
-        slot_uid: int | None = None
-        slot_acquired = False
+        held_lease = lease
         try:
-            if self._slot_pool is not None:
-                slot_uid = await self._slot_pool.acquire()
-                slot_acquired = True
-                await self._dispatch_and_mark(row, slot_uid=slot_uid)
-            elif self._semaphore is not None:
-                async with self._semaphore:
-                    await self._dispatch_and_mark(row)
-            else:
-                await self._dispatch_and_mark(row)
+            if held_lease is None:
+                held_lease = await self._acquire_slot()
+            await self._dispatch_and_mark(row, slot_uid=held_lease.slot_uid)
         except Exception as exc:
             if row.delivery_id in self._shutdown_cancelled:
                 # stop() already marked this row for immediate resume. An
@@ -879,11 +944,8 @@ class WorkerPool:
             self._cancelled.discard(row.delivery_id)
             self._shutdown_cancelled.discard(row.delivery_id)
             self._cancel_hooks.pop(row.delivery_id, None)
-            if slot_acquired and self._slot_pool is not None:
-                try:
-                    await asyncio.to_thread(_reap_slot, slot_uid)
-                finally:
-                    self._slot_pool.release(slot_uid)
+            if held_lease is not None:
+                await self._release_slot(held_lease, reap=True)
             await self._reclaim_event_caches(row)
             await self._release(row)
             clear_current_event(token)

@@ -965,6 +965,7 @@ async def handle_review(
     comment = payload.get("comment") or {}
     user = comment.get("user") or {}
     review_payload = {
+        "id": int(comment.get("id") or 0),
         "author": str(user.get("login") or ""),
         "body": str(comment.get("body") or ""),
         "path": str(comment.get("path") or ""),
@@ -989,7 +990,9 @@ async def handle_review(
     try:
         review_thread = await _fetch_thread(github, repo_full, pr_number, is_pr=True)
     except Exception as exc:  # noqa: BLE001 - context is best-effort
-        log.warning("handle_review thread fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)[:200]})
+        log.warning(
+            "handle_review thread fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)[:200]}
+        )
         review_thread = ()
     await run_task(
         task_kind="handle_review",
@@ -1262,11 +1265,7 @@ async def handle_pr_followup(
             db.release_pr_followup_items(issue_key_value, delivery_id)
             _record_skip(db, delivery_id, "pr_followup_review_workspace")
             return
-    prior_claims = {
-        key
-        for key, owner in db.claimed_pr_followup_items(issue_key_value).items()
-        if owner == delivery_id
-    }
+    prior_claims = {key for key, owner in db.claimed_pr_followup_items(issue_key_value).items() if owner == delivery_id}
     if prior_claims:
         # A retry of this exact delivery: the turn had already started once.
         # If a terminal action was recorded after the event was claimed, the
@@ -1373,7 +1372,9 @@ async def handle_pr_followup(
     try:
         thread = await _fetch_thread(github, repo_full, pr_number, is_pr=True)
     except Exception as exc:  # noqa: BLE001 - prompt context is best-effort
-        log.warning("pr followup thread fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)[:200]})
+        log.warning(
+            "pr followup thread fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)[:200]}
+        )
         thread = ()
     current_items = set(work.item_keys())
     if current_items - prior_claims:

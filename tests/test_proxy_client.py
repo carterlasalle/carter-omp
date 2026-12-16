@@ -1030,6 +1030,49 @@ async def test_release_read_payloads_deserialize() -> None:
 
 
 @pytest.mark.asyncio
+async def test_review_reply_and_resolve_round_trip() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured.append(req)
+        body = json.loads(req.content)
+        if req.url.path == "/gh/v1/reply_review_comment":
+            assert body == {
+                "repo": "octo/widget",
+                "pr_number": 4,
+                "comment_id": 9,
+                "body": "fixed",
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "id": 10,
+                    "author": "carter_omp-bot",
+                    "body": "fixed",
+                    "path": "src/a.py",
+                    "line": 12,
+                    "created_at": "t",
+                    "updated_at": "t",
+                },
+            )
+        if req.url.path == "/gh/v1/resolve_review_thread":
+            assert body == {"repo": "octo/widget", "pr_number": 4, "thread_id": "PRRT_1"}
+            return httpx.Response(200, json={"thread_id": "PRRT_1", "resolved": True})
+        return httpx.Response(404, json={"message": "unexpected " + req.url.path})
+
+    client = GitHubProxyClient(
+        base_url="http://proxy.test",
+        hmac_key=_HMAC,
+        transport=httpx.MockTransport(handler),
+        run_token=_test_run_token(),
+    )
+    reply = await client.reply_review_comment("octo/widget", 4, 9, "fixed")
+    assert reply.id == 10 and reply.body == "fixed" and reply.line == 12
+    assert await client.resolve_review_thread("octo/widget", 4, "PRRT_1") is True
+    assert len(captured) == 2
+
+
+@pytest.mark.asyncio
 async def test_pr_state_and_merge_endpoints_round_trip() -> None:
     captured: list[httpx.Request] = []
 

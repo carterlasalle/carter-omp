@@ -540,7 +540,9 @@ _TERMINAL_RELEASE_TOOLS: frozenset[str] = frozenset({"release_retag", "abort_tas
 # A mention's deliverable *is* the reply: without it the human is left with a
 # run that consumed tokens and said nothing (see the 2026-10-07 run on
 # personal_website#64, which ended after todo/bash calls with no comment).
-_TERMINAL_COMMENT_TOOLS: frozenset[str] = frozenset({"gh_post_comment", "abort_task"})
+_TERMINAL_COMMENT_TOOLS: frozenset[str] = frozenset(
+    {"gh_post_comment", "gh_reply_review_comment", "gh_resolve_review_thread", "abort_task"}
+)
 _PR_REQUIRING_CLASSIFICATIONS: frozenset[str] = frozenset({"bug", "documentation"})
 
 
@@ -1077,6 +1079,8 @@ def _build_prompt(
             line_range = ""
         body = str(review_payload.get("body") or "")
         author = str(review_payload.get("author") or "")
+        comment_id_raw = review_payload.get("id")
+        comment_id = comment_id_raw if isinstance(comment_id_raw, int) and comment_id_raw > 0 else None
         return persona.followup_review(
             repo=inputs.repo,
             workspace=inputs.workspace,
@@ -1085,6 +1089,7 @@ def _build_prompt(
             comment_body=body,
             comment_path=path,
             comment_line_range=line_range,
+            comment_id=comment_id,
             thread=thread,
         )
     raise ValueError(f"unknown task kind: {task_kind!r}")

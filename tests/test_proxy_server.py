@@ -438,9 +438,7 @@ async def test_list_comments(proxy_settings: Settings) -> None:
         )
     assert resp.status_code == 200
     assert resp.json() == {
-        "items": [
-            {"id": 1, "author": "u", "body": "hi", "created_at": "2026-01-01T00:00:00Z", "updated_at": ""}
-        ],
+        "items": [{"id": 1, "author": "u", "body": "hi", "created_at": "2026-01-01T00:00:00Z", "updated_at": ""}],
     }
 
 
@@ -718,6 +716,118 @@ async def test_authenticated_login(proxy_settings: Settings) -> None:
         )
     assert resp.status_code == 200
     assert resp.json() == {"login": "carter_omp-bot"}
+
+
+async def test_reply_review_comment_and_resolve_thread(proxy_settings: Settings) -> None:
+    graphql_body = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "reviewThreads": {
+                        "nodes": [
+                            {
+                                "id": "PRRT_1",
+                                "isResolved": False,
+                                "isOutdated": False,
+                                "path": "a.py",
+                                "line": 3,
+                                "comments": {
+                                    "nodes": [
+                                        {
+                                            "databaseId": 9,
+                                            "author": {"login": "rev"},
+                                            "body": "fix this",
+                                            "path": "a.py",
+                                            "line": 3,
+                                            "createdAt": "t1",
+                                            "updatedAt": "t1",
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    resolve_body = {"data": {"resolveReviewThread": {"thread": {"id": "PRRT_1", "isResolved": True}}}}
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/graphql":
+            body = json.loads(req.content)
+            query = str(body.get("query") or "")
+            if "reviewThreads" in query:
+                return httpx.Response(200, json=graphql_body)
+            if "resolveReviewThread" in query:
+                assert body.get("variables") == {"threadId": "PRRT_1"}
+                return httpx.Response(200, json=resolve_body)
+            return httpx.Response(404, json={"message": "unexpected query"})
+        if req.url.path == "/repos/octo/widget/pulls/4/comments/9/replies":
+            assert json.loads(req.content) == {"body": "fixed"}
+            return httpx.Response(
+                201,
+                json={
+                    "id": 10,
+                    "user": {"login": "carter_omp-bot"},
+                    "body": "fixed",
+                    "path": "a.py",
+                    "line": 3,
+                    "created_at": "t2",
+                },
+            )
+        return httpx.Response(404, json={"message": "unexpected " + req.url.path})
+
+    app = _build_app(proxy_settings, gh)
+    token = _run_token(issue=None, pull_request=4, capabilities={"comment"})
+    reply_body = b'{"repo":"octo/widget","pr_number":4,"comment_id":9,"body":"fixed"}'
+    resolve_request = b'{"repo":"octo/widget","pr_number":4,"thread_id":"PRRT_1"}'
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/reply_review_comment",
+            content=reply_body,
+            headers={
+                **_signed("POST", "/gh/v1/reply_review_comment", reply_body, run_token=token),
+                "Content-Type": "application/json",
+            },
+        )
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["id"] == 10 and payload["author"] == "carter_omp-bot"
+        assert payload["body"] == "fixed"
+
+        resp = await client.post(
+            "/gh/v1/resolve_review_thread",
+            content=resolve_request,
+            headers={
+                **_signed("POST", "/gh/v1/resolve_review_thread", resolve_request, run_token=token),
+                "Content-Type": "application/json",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"thread_id": "PRRT_1", "resolved": True}
+
+        missing_body = b'{"repo":"octo/widget","pr_number":4,"comment_id":999,"body":"fixed"}'
+        resp = await client.post(
+            "/gh/v1/reply_review_comment",
+            content=missing_body,
+            headers={
+                **_signed("POST", "/gh/v1/reply_review_comment", missing_body, run_token=token),
+                "Content-Type": "application/json",
+            },
+        )
+        assert resp.status_code == 404
+
+        bad_thread_body = b'{"repo":"octo/widget","pr_number":4,"thread_id":"PRRT_999"}'
+        resp = await client.post(
+            "/gh/v1/resolve_review_thread",
+            content=bad_thread_body,
+            headers={
+                **_signed("POST", "/gh/v1/resolve_review_thread", bad_thread_body, run_token=token),
+                "Content-Type": "application/json",
+            },
+        )
+        assert resp.status_code == 404
 
 
 # ============================================================================

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterable
+
 import pytest
 
 from carter_omp import tasks
@@ -48,6 +51,132 @@ def _make_pool(settings: Settings, db: Database, *, github: GitHubBackend | None
         git_transport=LocalGitTransport(token=None),
         slot_pool=SlotPool(),
     )
+
+
+def _single_slot_pool(settings: Settings, db: Database) -> WorkerPool:
+    return WorkerPool(
+        settings=settings,
+        db=db,
+        github=_StubGitHub(),
+        sandbox=_StubSandbox(),
+        git_transport=LocalGitTransport(token=None),
+        slot_pool=SlotPool([2001]),
+    )
+
+
+async def _await_event_state(db: Database, delivery: str, state: str) -> None:
+    for _ in range(100):
+        row = db.get_event(delivery)
+        if row is not None and row.state == state:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"{delivery} never reached {state}")
+
+
+def _started_at(db: Database, delivery: str) -> str | None:
+    with db._lock:  # noqa: SLF001
+        row = db._conn.execute(  # noqa: SLF001
+            "SELECT started_at FROM events WHERE delivery_id=?", (delivery,)
+        ).fetchone()
+    assert row is not None
+    return row["started_at"]
+
+
+@pytest.mark.asyncio
+async def test_slot_waiting_event_stays_queued_without_started_at(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = _single_slot_pool(settings, db)
+    for delivery, number in (("d-first", 1), ("d-second", 2)):
+        db.record_event(
+            delivery_id=delivery,
+            event_type="issues",
+            repo="octo/widget",
+            issue_key=f"octo/widget#{number}",
+            payload={"action": "opened"},
+        )
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def fake_dispatch(self: WorkerPool, row: EventRow, *, slot_uid: int | None = None) -> None:
+        assert slot_uid == 2001
+        if row.delivery_id == "d-first":
+            first_started.set()
+            await release_first.wait()
+        else:
+            second_started.set()
+
+    monkeypatch.setattr(WorkerPool, "_dispatch", fake_dispatch)
+    dispatch = asyncio.create_task(pool._dispatch_loop(), name="test-dispatch-loop")  # noqa: SLF001
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=1.0)
+        await asyncio.sleep(0.05)
+
+        first = db.get_event("d-first")
+        assert first is not None and first.state == "running"
+        assert _started_at(db, "d-first") is not None
+        second = db.get_event("d-second")
+        assert second is not None and second.state == "queued"
+        assert _started_at(db, "d-second") is None
+        assert [entry["delivery_id"] for entry in db.list_running_events()] == ["d-first"]
+
+        release_first.set()
+        await asyncio.wait_for(second_started.wait(), timeout=1.0)
+        await _await_event_state(db, "d-second", "done")
+        assert _started_at(db, "d-second") is not None
+        assert _started_at(db, "d-first") is not None
+    finally:
+        release_first.set()
+        pool._stop.set()  # noqa: SLF001
+        pool.wake()
+        await asyncio.wait_for(dispatch, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_loop_exits_when_stopped_while_waiting_for_slot(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = _single_slot_pool(settings, db)
+    for delivery, number in (("d-first", 1), ("d-second", 2)):
+        db.record_event(
+            delivery_id=delivery,
+            event_type="issues",
+            repo="octo/widget",
+            issue_key=f"octo/widget#{number}",
+            payload={"action": "opened"},
+        )
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fake_dispatch(self: WorkerPool, row: EventRow, *, slot_uid: int | None = None) -> None:
+        del slot_uid
+        if row.delivery_id == "d-first":
+            first_started.set()
+            await release_first.wait()
+
+    monkeypatch.setattr(WorkerPool, "_dispatch", fake_dispatch)
+    dispatch = asyncio.create_task(pool._dispatch_loop(), name="test-dispatch-loop")  # noqa: SLF001
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=1.0)
+        await asyncio.sleep(0.05)
+        pool._stop.set()  # noqa: SLF001
+        await asyncio.wait_for(dispatch, timeout=1.0)
+
+        second = db.get_event("d-second")
+        assert second is not None and second.state == "queued"
+        assert _started_at(db, "d-second") is None
+    finally:
+        release_first.set()
+        pending = list(pool._inflight_tasks)  # noqa: SLF001
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=1.0)
+        if not dispatch.done():
+            dispatch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dispatch
 
 
 def _pr_row(action: str, *, delivery: str = "pr1") -> EventRow:
@@ -544,9 +673,10 @@ async def test_reaper_removes_abandoned_workspace_without_live_event(settings: S
     removed: list[tuple[str, int | str]] = []
 
     class _ReapingSandbox(_StubSandbox):
-        def reap_settled_workspaces(self, keys) -> int:  # type: ignore[no-untyped-def]
-            removed.extend(keys)
-            return len(keys)
+        def reap_settled_workspaces(self, keys: Iterable[tuple[str, int | str]]) -> int:
+            items = list(keys)
+            removed.extend(items)
+            return len(items)
 
     def _pool() -> WorkerPool:
         pool = _make_pool(settings, db)
@@ -565,9 +695,10 @@ async def test_reaper_skips_abandoned_workspace_with_live_event(settings: Settin
     removed: list[tuple[str, int | str]] = []
 
     class _ReapingSandbox(_StubSandbox):
-        def reap_settled_workspaces(self, keys) -> int:  # type: ignore[no-untyped-def]
-            removed.extend(keys)
-            return len(keys)
+        def reap_settled_workspaces(self, keys: Iterable[tuple[str, int | str]]) -> int:
+            items = list(keys)
+            removed.extend(items)
+            return len(items)
 
     def _pool() -> WorkerPool:
         pool = _make_pool(settings, db)
@@ -594,7 +725,8 @@ async def test_reaper_keeps_going_when_one_remove_fails(settings: Settings, db: 
     removed: list[tuple[str, int | str]] = []
 
     class _FlakySandbox(_StubSandbox):
-        def reap_settled_workspaces(self, keys) -> int:  # type: ignore[no-untyped-def]
+        def reap_settled_workspaces(self, keys: Iterable[tuple[str, int | str]]) -> int:
+            del keys
             raise OSError("disk hiccup")
 
     def _pool() -> WorkerPool:

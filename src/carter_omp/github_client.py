@@ -804,7 +804,7 @@ class GitHubClient:
             "}}}}}"
         )
         data = await self.graphql(query, {"owner": owner, "name": name, "number": pr_number})
-        repo_obj = (data.get("data") or {}).get("repository") if isinstance(data, Mapping) else None
+        repo_obj = (data.get("data") or {}).get("repository")
         pr_obj = (repo_obj or {}).get("pullRequest") if isinstance(repo_obj, Mapping) else None
         nodes = ((pr_obj or {}).get("reviewThreads") or {}).get("nodes") if isinstance(pr_obj, Mapping) else None
         return [_review_thread_from_payload(item) for item in nodes or [] if isinstance(item, Mapping)]
@@ -823,7 +823,7 @@ class GitHubClient:
         except GitHubError as exc:
             log.info("merge queue lookup unavailable", extra={"repo": repo, "pr": pr_number, "err": str(exc)[:160]})
             return None
-        repo_obj = (data.get("data") or {}).get("repository") if isinstance(data, Mapping) else None
+        repo_obj = (data.get("data") or {}).get("repository")
         pr_obj = (repo_obj or {}).get("pullRequest") if isinstance(repo_obj, Mapping) else None
         if not isinstance(pr_obj, Mapping):
             return None
@@ -847,9 +847,12 @@ class GitHubClient:
         try:
             data = await self.graphql(query, {"owner": owner, "name": name, "number": pr_number})
         except GitHubError as exc:
-            log.info("merge queue enablement lookup unavailable", extra={"repo": repo, "pr": pr_number, "err": str(exc)[:160]})
+            log.info(
+                "merge queue enablement lookup unavailable",
+                extra={"repo": repo, "pr": pr_number, "err": str(exc)[:160]},
+            )
             return False
-        repo_obj = (data.get("data") or {}).get("repository") if isinstance(data, Mapping) else None
+        repo_obj = (data.get("data") or {}).get("repository")
         pr_obj = (repo_obj or {}).get("pullRequest") if isinstance(repo_obj, Mapping) else None
         return bool(pr_obj.get("isMergeQueueEnabled")) if isinstance(pr_obj, Mapping) else False
 
@@ -978,25 +981,32 @@ class GitHubClient:
             f"/repos/{repo}/pulls/{pr_number}/comments",
             params={"per_page": 100},
         )
-        out: list[ReviewCommentInfo] = []
-        for item in data or []:
-            user = item.get("user") or {}
-            line = item.get("line")
-            if not isinstance(line, int):
-                orig = item.get("original_line")
-                line = orig if isinstance(orig, int) else None
-            out.append(
-                ReviewCommentInfo(
-                    id=int(item.get("id") or 0),
-                    author=str(user.get("login") or ""),
-                    body=str(item.get("body") or ""),
-                    path=str(item.get("path") or ""),
-                    line=line,
-                    created_at=str(item.get("created_at") or ""),
-                    updated_at=str(item.get("updated_at") or ""),
-                )
-            )
-        return out
+        return [_review_comment_from_payload(item) for item in data or [] if isinstance(item, Mapping)]
+
+    # trace:v1 id=impl.github-reply-review-comment work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def reply_review_comment(self, repo: str, pr_number: int, comment_id: int, body: str) -> ReviewCommentInfo:
+        """Reply inside an inline PR review comment's thread."""
+        data = await self.request(
+            "POST",
+            f"/repos/{repo}/pulls/{pr_number}/comments/{comment_id}/replies",
+            json={"body": body},
+        )
+        if not isinstance(data, Mapping):
+            raise GitHubError(500, "malformed review comment reply")
+        return _review_comment_from_payload(data)
+
+    # trace:v1 id=impl.github-resolve-review-thread work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def resolve_review_thread(self, repo: str, pr_number: int, thread_id: str) -> bool:
+        """Mark a PR review thread resolved via GitHub GraphQL."""
+        del repo, pr_number
+        query = "mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId}){thread{id isResolved}}}"
+        data = await self.graphql(query, {"threadId": thread_id})
+        payload = data.get("data")
+        result = payload.get("resolveReviewThread") if isinstance(payload, Mapping) else None
+        thread = result.get("thread") if isinstance(result, Mapping) else None
+        if not isinstance(thread, Mapping):
+            raise GitHubError(500, "malformed resolveReviewThread response")
+        return bool(thread.get("isResolved"))
 
     # trace:v1 id=impl.github-list-pr-reviews work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
     async def list_pr_reviews(self, repo: str, pr_number: int) -> list[PullRequestReviewInfo]:
@@ -1314,6 +1324,24 @@ def _issue_from_payload(repo: str, data: Mapping[str, Any]) -> IssueInfo:
 
 
 # trace:exempt reason=internal-detail
+def _review_comment_from_payload(data: Mapping[str, Any]) -> ReviewCommentInfo:
+    user = data.get("user") or {}
+    line = data.get("line")
+    if not isinstance(line, int):
+        orig = data.get("original_line")
+        line = orig if isinstance(orig, int) else None
+    return ReviewCommentInfo(
+        id=int(data.get("id") or 0),
+        author=str(user.get("login") or "") if isinstance(user, Mapping) else "",
+        body=str(data.get("body") or ""),
+        path=str(data.get("path") or ""),
+        line=line if isinstance(line, int) else None,
+        created_at=str(data.get("created_at") or ""),
+        updated_at=str(data.get("updated_at") or ""),
+    )
+
+
+# trace:exempt reason=internal-detail
 def _pr_review_from_payload(data: Mapping[str, Any]) -> PullRequestReviewInfo:
     user = data.get("user") or {}
     body = str(data.get("body") or "").strip()
@@ -1341,7 +1369,9 @@ def _check_run_from_payload(data: Mapping[str, Any]) -> CheckRunInfo:
 
 # trace:exempt reason=internal-detail
 def _review_thread_from_payload(data: Mapping[str, Any]) -> ReviewThreadInfo:
-    comments_raw = ((data.get("comments") or {}).get("nodes") if isinstance(data.get("comments"), Mapping) else None) or []
+    comments_raw = (
+        (data.get("comments") or {}).get("nodes") if isinstance(data.get("comments"), Mapping) else None
+    ) or []
     comments: list[ReviewThreadCommentInfo] = []
     for item in comments_raw:
         if not isinstance(item, Mapping):

@@ -13,6 +13,8 @@ versions are `Unreleased` until the first tagged release.
 
 ### Added
 
+- **Inline review replies and thread resolution.** `gh_reply_review_comment` replies inside an inline PR review comment's thread using comment id and then resolves that thread through GitHub GraphQL; `gh_resolve_review_thread` resolves an open thread by id. Both are available on inbound PR threads with `comment` capability, are enforced through the proxy with PR membership and run-token checks, and are required in PR follow-up and inline-review prompts instead of substituting a top-level PR comment.
+
 - **PR follow-up dispatch recovery, merge-method selection, and GitHub outbound guards.**
   - `pr_followup_dispatches` is now consulted by the collector: a watcher ignores claimed items, a retrying delivery includes only its own claims, and a crash-recovery path detects a terminal action recorded after claim to finalize without rerunning; mid-turn crashes resume with an explicit resume note instead of redelivering the full event. Exhausted crash-retry events release their claims.
   - `gh_merge_pr` now picks the merge method from repo allowed methods (`CARTER_OMP_PR_MERGE_METHOD`, default auto) or an explicit `merge_method`, refuses disallowed methods, and omits the method on merge-queue branches so the queue can choose.
@@ -116,6 +118,7 @@ versions are `Unreleased` until the first tagged release.
   human never triggers, and neither does `unassigned`.
 
 ### Fixed
+- **Queued events waiting for a concurrency slot no longer report as running.** The dispatcher now acquires a slot before claiming the next event, so slot-waiting rows stay `queued` with `started_at` unset and do not appear in `running_events`; `started_at` marks actual execution. Stopping the pool interrupts a slot wait immediately.
 - **Adopted review branches no longer trip the push identity gate on the inherited PR history.** The gate (and the co-author-trailer normalizer) excluded only commits reachable from an `origin/*` ref, but an adopted PR head can live on no such ref — a fork head arrives via `FETCH_HEAD` only, a same-repo head whose branch was since deleted is pruned away — so all of the human-authored base landed in the identity scan and the run was told to `amend --reset-author` work it must not rewrite (`mockingbird#413`: four author commits listed, run stalled, maintainer pushed by hand). `adopt_review_workspace` now records the inherited head in local-only `refs/carter-omp/base/<branch>` (moved on re-adoption, never pushed — the push refspec ships just the branch), and the unpushed range anchors there when it still ancestors `HEAD`, falling back to the remote-reachability form otherwise. Fixes #61.
 
 - **Review-workspace adoption no longer depends on `git switch -B`.** The

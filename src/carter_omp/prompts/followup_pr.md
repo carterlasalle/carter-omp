@@ -60,6 +60,8 @@ This is **your own PR**. Resolve every pending item above on the checked-out bra
 ### Finish
 
 - Run the relevant tests/checks; commit follow-up changes with a conventional message; push once with `gh_push_branch` when code changed.
+- For every inline review comment above, reply inside that comment's own thread with `gh_reply_review_comment(comment_id=..., body=...)` after fixing or explaining; it resolves the thread. Never answer an inline review comment only with a top-level `gh_post_comment`.
+- For an open review thread with no new inline comment, verify or fix it and resolve it with `gh_resolve_review_thread(thread_id=...)`.
 - If a human review comment states a reusable repository rule, call `record_solution` once with `trigger` (the next run's situation) and `body` (the rule and where it applies) after resolving it.
-- Post at most ONE `gh_post_comment` on PR #{{pr.number}} summarizing each concrete fix and its verification, one bullet per item. If nothing actionable remains, post one concise comment saying so and make no code change. If you merge with `gh_merge_pr`, that is your terminal action — do not also post a "merging" comment.
+- Post at most ONE `gh_post_comment` on PR #{{pr.number}} for PR-level updates not covered by inline replies (overall verification or non-inline items), one bullet per item. If nothing actionable remains, post one concise comment saying so and make no code change. If you merge with `gh_merge_pr`, that is your terminal action — do not also post a "merging" comment.
 - Write for the PR's squash-commit audience: point first, concrete, no filler, no thanks, no restating what a reviewer said, no history narration.

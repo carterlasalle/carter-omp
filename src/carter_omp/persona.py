@@ -345,9 +345,7 @@ def kickoff(
 
 
 # trace:v1 id=impl.persona-kickoff-pr-review work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
-def kickoff_pr_review(
-    *, repo: RepoInfo, pr: PullRequestInfo, workspace: Workspace, thread: tuple = ()
-) -> str:
+def kickoff_pr_review(*, repo: RepoInfo, pr: PullRequestInfo, workspace: Workspace, thread: tuple = ()) -> str:
     return render(
         _load("kickoff_pr_review.md"),
         {"repo": repo, "pr": pr, "workspace": workspace, "thread": _render_recent_thread(thread)},
@@ -562,6 +560,7 @@ def followup_review(
     comment_body: str,
     comment_path: str,
     comment_line_range: str,
+    comment_id: int | None = None,
     thread: tuple = (),
 ) -> str:
     return render(
@@ -571,6 +570,8 @@ def followup_review(
             "workspace": workspace,
             "pr": {"number": pr_number},
             "comment": {
+                "id": comment_id or "",
+                "id_suffix": f" (comment id {comment_id})" if comment_id else "",
                 "author": comment_author,
                 "body": comment_body,
                 "path": comment_path,
@@ -629,7 +630,9 @@ def _render_pr_followup_sections(
     for check in failed_checks or []:
         url = getattr(check, "html_url", "") or ""
         suffix = f" ([details]({url}))" if url else ""
-        ci_parts.append(f"- Check `{getattr(check, 'name', '')}` — {getattr(check, 'conclusion', '') or 'failed'}{suffix}")
+        ci_parts.append(
+            f"- Check `{getattr(check, 'name', '')}` — {getattr(check, 'conclusion', '') or 'failed'}{suffix}"
+        )
     for run in ci_failures:
         lines = [
             f"### `{run.get('name') or 'workflow'}` — {run.get('conclusion') or 'failed'} "
@@ -706,7 +709,10 @@ def _render_pr_followup_sections(
         comments_raw = getattr(thread_obj, "comments", ()) or ()
         comment_lines = []
         for c in comments_raw:
-            comment_lines.append(f"- @{getattr(c, 'author', '') or 'unknown'}: {_clip_text(str(getattr(c, 'body', '') or ''), 800)}")
+            comment_lines.append(
+                f"- @{getattr(c, 'author', '') or 'unknown'} (id {getattr(c, 'id', 0)}): "
+                f"{_clip_text(str(getattr(c, 'body', '') or ''), 800)}"
+            )
         path = getattr(thread_obj, "path", "") or ""
         line = getattr(thread_obj, "line", None)
         anchor = f"`{path}`" + (f":L{line}" if isinstance(line, int) else "")
@@ -716,16 +722,24 @@ def _render_pr_followup_sections(
         if getattr(thread_obj, "is_outdated", False):
             flags.append("outdated")
         flag_text = f" ({', '.join(flags)})" if flags else ""
-        thread_parts.append(f"### Thread `{getattr(thread_obj, 'id', '')}` on {anchor}{flag_text}\n" + "\n".join(comment_lines))
+        thread_parts.append(
+            f"### Thread `{getattr(thread_obj, 'id', '')}` on {anchor}{flag_text}\n" + "\n".join(comment_lines)
+        )
     open_threads_section = "\n\n".join(thread_parts) or "None."
 
     queue_lines: list[str] = []
     if queue_entry is not None:
         state = getattr(queue_entry, "state", "") or "queued"
         position = getattr(queue_entry, "position", None)
-        queue_lines.append(f"PR is in the merge queue (state {state}" + (f", position {position}" if position is not None else "") + ").")
+        queue_lines.append(
+            f"PR is in the merge queue (state {state}"
+            + (f", position {position}" if position is not None else "")
+            + ")."
+        )
     if queue_removed:
-        queue_lines.append("PR was removed from the merge queue without merging; inspect the reason/checks before acting.")
+        queue_lines.append(
+            "PR was removed from the merge queue without merging; inspect the reason/checks before acting."
+        )
     queue_section = " ".join(queue_lines) if queue_lines else "None."
 
     if merge_ready:
@@ -770,10 +784,17 @@ def _render_pr_followup_sections(
             "other people. Do not answer what asks nothing; do not thank or restate. Address every concrete finding "
             "in code or explain with evidence why it does not apply."
         )
+    if review_comments:
+        actions.append(
+            "**Inline review comments**: for every inline review comment above, reply inside that comment's own "
+            "thread with `gh_reply_review_comment(comment_id=..., body=...)` after fixing or explaining; it resolves "
+            "the thread. Never answer an inline comment only with a top-level `gh_post_comment`."
+        )
     if open_threads:
         actions.append(
-            "**Open review threads**: re-check each thread above. If it still applies, fix it or reply with evidence; "
-            "if it is waiting on another person/PR, state that once and do not nag."
+            "**Open review threads**: re-check each thread above. If it still applies, fix it and reply inline with "
+            "`gh_reply_review_comment`; if it is already addressed, resolve it with `gh_resolve_review_thread(thread_id=...)`. "
+            "If it is waiting on another person/PR, state that once and do not nag."
         )
     if queue_entry is not None:
         actions.append(
@@ -865,6 +886,7 @@ def followup_pr(
             ),
         },
     )
+
 
 def unable_to_reproduce_comment(*, diagnosis: str, info_needed: str) -> str:
     return render(

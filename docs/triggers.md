@@ -94,7 +94,10 @@ mention, scoped to the bot-authored PR and configured reviewers:
 - `handle_pr_followup` batches every pending item into one run: resolve
   conflicts against `origin/<base>`, fix failing CI at the root, address
   review/issue comments, push the PR branch, and post one summary comment.
-  Addressed items are ledgered so the same comment/run cannot re-trigger.
+  Inline review comments get an inline thread reply via
+  `gh_reply_review_comment`, which also resolves that thread; already-addressed
+  open threads can be resolved with `gh_resolve_review_thread`. Addressed items
+  are ledgered so the same comment/run cannot re-trigger.
 
 ## What does NOT trigger
 
