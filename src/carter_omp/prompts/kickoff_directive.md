@@ -16,6 +16,8 @@ Working branch (checked out at cwd): `{{workspace.branch}}`
 
 {{thread}}
 
+The recent conversation still stands as context: if another person said they are handling this issue or asked you to wait, respect that unless this directive explicitly overrides it.
+
 ## Directive from @{{directive.author}}
 
 {{directive.body}}

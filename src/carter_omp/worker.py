@@ -978,6 +978,7 @@ def _build_prompt(
     thread: tuple[ThreadMessage, ...] = (),
     pr_followup: PrFollowupWork | None = None,
     resuming: bool = False,
+    pr_followup_resumed: bool = False,
 ) -> str:
     if task_kind == "handle_release_ci":
         assert inputs.release is not None
@@ -1040,7 +1041,7 @@ def _build_prompt(
         )
     if task_kind == "handle_pr_followup":
         assert pr_followup is not None
-        return persona.followup_pr(
+        prompt = persona.followup_pr(
             repo=inputs.repo,
             pr=pr_followup.pr,
             workspace=inputs.workspace,
@@ -1060,6 +1061,9 @@ def _build_prompt(
             merge_approvals=list(pr_followup.merge_approvals),
             thread=thread,
         )
+        if pr_followup_resumed:
+            prompt = f"{persona.resume_pr_followup()}\n\n{prompt}"
+        return prompt
     if task_kind == "handle_review":
         assert review_payload is not None
         path = str(review_payload.get("path") or "")
@@ -1705,6 +1709,7 @@ async def run_task(
     directive: DirectiveInfo | None = None,
     thread: tuple[ThreadMessage, ...] = (),
     pr_followup: PrFollowupWork | None = None,
+    pr_followup_resumed: bool = False,
 ) -> str | None:
     """Async wrapper that runs the synchronous RPC driver on a worker thread."""
     review_mode = task_kind == "review_pr" or inputs.workspace.branch.startswith("review/pr-")
@@ -1771,6 +1776,7 @@ async def run_task(
         thread=thread,
         pr_followup=pr_followup,
         resuming=resuming,
+        pr_followup_resumed=pr_followup_resumed,
     )
     if not resuming:
         prompt = _solution_injection(inputs.db, inputs.issue, directive) + prompt

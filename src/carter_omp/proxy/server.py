@@ -993,6 +993,18 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse({"entry": _serialize(entry) if entry is not None else None})
 
+    # trace:v1 id=impl.proxy-merge-queue-enabled work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    @app.get("/gh/v1/merge_queue_enabled")
+    async def get_merge_queue_enabled(request: Request, repo: str, pr_number: int) -> JSONResponse:
+        await _authenticate(request)
+        _enforce_repo_scope(request.app.state.settings, repo)
+        github = _scoped_client(request, repo)
+        try:
+            enabled = await github.is_merge_queue_enabled(repo, pr_number)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"enabled": bool(enabled)})
+
     # ---- writes ----
     async def _json_body(request: Request) -> dict[str, Any]:
         await _authenticate(request)
@@ -1063,13 +1075,20 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         repo = _require_str(data.get("repo"), "repo")
         number = _require_int(data.get("number"), "number")
         head_sha = _require_str(data.get("head_sha"), "head_sha")
+        merge_method = data.get("merge_method")
+        if merge_method is not None:
+            merge_method = _require_str(merge_method, "merge_method")
+            if merge_method not in ("merge", "squash", "rebase"):
+                raise HTTPException(400, "invalid 'merge_method'")
         _enforce_repo_scope(cfg, repo)
         _require_run_cap(token, "merge_pr")
         _require_run_repo(token, repo)
         _require_run_thread(token, number)
         github = _scoped_client(request, repo)
         try:
-            result = await github.merge_pull_request(repo, number, head_sha=head_sha)
+            result = await github.merge_pull_request(
+                repo, number, head_sha=head_sha, merge_method=merge_method
+            )
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(result))

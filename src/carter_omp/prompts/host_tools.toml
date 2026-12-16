@@ -140,12 +140,13 @@ repo = "Target repo. Defaults to the repo this run works on; only declared depen
 labels = "Labels to attach. Defaults to [\"carter-omp-finding\"]."
 
 [gh_merge_pr]
-description = "Merge the session's own PR at its current head SHA after the host re-verifies every gate: open/non-draft/mergeable/clean base state, a human approval at that head, all checks terminal green and required checks present, and no unresolved review threads. GitHub's own merge rules run last. Use ONLY when the PR is explicitly merge-ready (not when a person said they will merge it or asked you to wait). On a merge-queue branch the result may be `enqueued`."
+description = "Merge the session's own PR at its current head SHA after the host re-verifies every gate: open/non-draft/mergeable/clean base state, a human approval at that head, all checks terminal green and required checks present, and no unresolved review threads. GitHub's own merge rules run last. Use ONLY when the PR is explicitly merge-ready (not when a person said they will merge it or asked you to wait). The merge method is chosen automatically from the methods the repository allows unless `merge_method` is explicit; a merge-queue branch rejects custom methods, so none is sent and the result may be `enqueued`."
 
 [gh_merge_pr.parameters]
 head_sha = "Current PR head commit SHA from the follow-up event or PR status. Refuses if the PR head has moved."
 number = "Optional PR number override; defaults to the inbound PR."
 skip_optional_checks = "Only when a person explicitly asked to skip a slow non-required check: check names to ignore. Required checks are refused; unknown names are refused."
+merge_method = "Optional explicit merge method: merge, squash, or rebase. Omit to use the configured preference (default auto: first method the repository allows). Ignored on merge-queue branches, where GitHub rejects custom methods."
 
 [repro_record]
 description = "Persist a reproduction transcript (command, output, exit code) for the issue."

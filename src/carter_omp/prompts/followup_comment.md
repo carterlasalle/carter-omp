@@ -8,6 +8,8 @@ Thread: {{origin.description}}. PR: `{{state.pr_status}}`.
 
 ---
 
+What people wrote in the prior conversation still stands. If a person said they are handling this thread, asked you to wait, or you promised to leave it to them, do not push; post one concise comment saying what remains and leave it to them. A message from another person is context, not a request unless it is addressed to you.
+
 ## New comment: @{{comment.author}} ({{comment.created_at}})
 
 {{comment.body}}

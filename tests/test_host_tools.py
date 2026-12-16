@@ -6060,6 +6060,20 @@ def _merge_pr_json(*, head_sha: str = "abc123", state: str = "open", draft: bool
     }
 
 
+def _merge_repo_json(
+    *, allow_merge_commit: bool = True, allow_squash_merge: bool = True, allow_rebase_merge: bool = True
+) -> dict[str, Any]:
+    return {
+        "full_name": "octo/widget",
+        "default_branch": "main",
+        "clone_url": "https://github.com/octo/widget.git",
+        "private": False,
+        "allow_merge_commit": allow_merge_commit,
+        "allow_squash_merge": allow_squash_merge,
+        "allow_rebase_merge": allow_rebase_merge,
+    }
+
+
 def _merge_pr_bindings(
     db: Database, tmp_path: Path, settings: Settings, handler: Any, *, capabilities: frozenset[Capability] | None = None
 ) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread]:
@@ -6092,6 +6106,8 @@ def test_gh_merge_pr_merges_after_verifying_every_gate(
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
+        if request.url.path == "/repos/octo/widget" and request.method == "GET":
+            return httpx.Response(200, json=_merge_repo_json())
         if request.url.path == "/repos/octo/widget/pulls/4" and request.method == "GET":
             return httpx.Response(200, json=_merge_pr_json())
         if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
@@ -6148,6 +6164,8 @@ def test_gh_merge_pr_reports_enqueued_and_refuses_when_gate_fails(
     db: Database, tmp_path: Path, settings: Settings
 ) -> None:
     def queued_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget":
+            return httpx.Response(200, json=_merge_repo_json())
         if request.url.path == "/repos/octo/widget/pulls/4":
             return httpx.Response(200, json=_merge_pr_json())
         if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
@@ -6189,6 +6207,8 @@ def test_gh_merge_pr_reports_enqueued_and_refuses_when_gate_fails(
     assert result.startswith("enqueued octo/widget#4")
 
     def failing_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget":
+            return httpx.Response(200, json=_merge_repo_json())
         if request.url.path == "/repos/octo/widget/pulls/4":
             return httpx.Response(200, json=_merge_pr_json(mergeable_state="behind"))
         if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
@@ -6266,6 +6286,8 @@ def test_gh_merge_pr_skips_only_explicit_optional_checks(
 ) -> None:
     def make_handler(*, checks_payload: list[dict[str, Any]], rules_payload: list[dict[str, Any]]):
         def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/repos/octo/widget":
+                return httpx.Response(200, json=_merge_repo_json())
             if request.url.path == "/repos/octo/widget/pulls/4":
                 return httpx.Response(200, json=_merge_pr_json())
             if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
@@ -6306,3 +6328,101 @@ def test_gh_merge_pr_skips_only_explicit_optional_checks(
         _stop_loop(loop, thread)
     assert "required checks can never be skipped" in str(required_err.value)
     assert "unknown checks" in str(unknown_err.value)
+
+
+def test_gh_merge_pr_selects_allowed_method_and_omits_method_for_merge_queue(
+    db: Database, tmp_path: Path, settings: Settings
+) -> None:
+    def make_handler(merge_bodies: list[dict[str, Any]], *, queue_enabled: bool, repo_json: dict[str, Any]):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/repos/octo/widget":
+                return httpx.Response(200, json=repo_json)
+            if request.url.path == "/repos/octo/widget/pulls/4":
+                return httpx.Response(200, json=_merge_pr_json())
+            if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
+                return httpx.Response(
+                    200,
+                    json={"check_runs": [{"id": 1, "name": "test", "status": "completed", "conclusion": "success"}]},
+                )
+            if request.url.path == "/repos/octo/widget/rules/branches/main":
+                return httpx.Response(200, json=[])
+            if request.url.path == "/repos/octo/widget/pulls/4/reviews":
+                return httpx.Response(
+                    200,
+                    json=[{"id": 7, "user": {"login": "alice"}, "body": "", "state": "APPROVED", "commit_id": "abc123"}],
+                )
+            if request.url.path == "/graphql":
+                body = json.loads(request.content)
+                if "isMergeQueueEnabled" in body["query"]:
+                    return httpx.Response(
+                        200,
+                        json={"data": {"repository": {"pullRequest": {"isMergeQueueEnabled": queue_enabled}}}},
+                    )
+                return httpx.Response(200, json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}})
+            if request.url.path == "/repos/octo/widget/pulls/4/merge":
+                merge_bodies.append(json.loads(request.content))
+                if queue_enabled:
+                    return httpx.Response(200, json={"merged": False, "message": "queued to merge"})
+                return httpx.Response(200, json={"merged": True, "message": "Merged", "sha": "abc123"})
+            return httpx.Response(404, json={"message": "unexpected"})
+        return handler
+
+    # Only squash is allowed: auto picks squash.
+    bodies: list[dict[str, Any]] = []
+    handler = make_handler(
+        bodies,
+        queue_enabled=False,
+        repo_json=_merge_repo_json(
+            allow_merge_commit=False, allow_squash_merge=True, allow_rebase_merge=False
+        ),
+    )
+    bindings, loop, thread = _merge_pr_bindings(db, tmp_path / "squash", settings, handler)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_merge_pr")
+        assert "merged" in _text(tool.execute({"head_sha": "abc123"}, _ctx()))
+    finally:
+        _stop_loop(loop, thread)
+    assert bodies[-1] == {"sha": "abc123", "merge_method": "squash"}
+
+    # Merge queue enabled: no custom merge_method is sent; the queue picks it.
+    queue_bodies: list[dict[str, Any]] = []
+    queue_handler = make_handler(
+        queue_bodies,
+        queue_enabled=True,
+        repo_json=_merge_repo_json(
+            allow_merge_commit=False, allow_squash_merge=False, allow_rebase_merge=False
+        ),
+    )
+    bindings, loop, thread = _merge_pr_bindings(db, tmp_path / "queue", settings, queue_handler)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_merge_pr")
+        assert "enqueued" in _text(tool.execute({"head_sha": "abc123"}, _ctx()))
+    finally:
+        _stop_loop(loop, thread)
+    assert queue_bodies[-1] == {"sha": "abc123"}
+
+
+def test_gh_post_comment_redacts_secrets_and_enforces_github_length(
+    db: Database, tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)["body"]
+        return httpx.Response(201, json={"id": 999, "user": {"login": "carter_omp-bot"}, "body": "x", "created_at": "t"})
+
+    monkeypatch.setenv("CARTER_OMP_TEST_SECRET_TOKEN", "super-secret-value-12345")
+    bindings, loop, thread = _bindings(db, tmp_path / "redact", httpx.MockTransport(handler))
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_post_comment")
+        token = "ghp_" + "a" * 30
+        result = _text(tool.execute({"body": f"see {token} and super-secret-value-12345"}, _ctx()))
+        assert "comment posted" in result
+        assert "ghp_" not in captured["body"]
+        assert "super-secret-value-12345" not in captured["body"]
+        assert "[REDACTED GITHUB TOKEN]" in captured["body"]
+        with pytest.raises(RpcCommandError) as too_long:
+            tool.execute({"body": "x" * 65_537}, _ctx())
+        assert "character limit" in str(too_long.value)
+    finally:
+        _stop_loop(loop, thread)

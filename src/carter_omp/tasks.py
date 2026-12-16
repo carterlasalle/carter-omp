@@ -24,10 +24,9 @@ from carter_omp.github_client import (
 from carter_omp.pr_followup import (
     PrFollowupWork,
     attach_ci_failure_dossier,
-    clear_batch_observation,
     collect_pr_followup_work,
     is_bot_account,
-    record_thread_nudges,
+    record_thread_nudge_items,
 )
 from carter_omp.sandbox import GitTransport, SandboxManager
 from carter_omp.worker import DirectiveInfo, ReleaseTaskContext, TaskInputs, ThreadMessage, run_task
@@ -1263,6 +1262,32 @@ async def handle_pr_followup(
             db.release_pr_followup_items(issue_key_value, delivery_id)
             _record_skip(db, delivery_id, "pr_followup_review_workspace")
             return
+    prior_claims = {
+        key
+        for key, owner in db.claimed_pr_followup_items(issue_key_value).items()
+        if owner == delivery_id
+    }
+    if prior_claims:
+        # A retry of this exact delivery: the turn had already started once.
+        # If a terminal action was recorded after the event was claimed, the
+        # crash happened after the work finished; finalize without re-running.
+        started_at = db.event_started_at(delivery_id)
+        if started_at is not None and db.successful_tool_call_since(
+            issue_key_value,
+            ("gh_post_comment", "gh_merge_pr", "abort_task"),
+            started_at,
+        ):
+            db.mark_pr_followup_items_handled(issue_key_value, prior_claims)
+            await record_thread_nudge_items(db, issue_key_value, prior_claims)
+            if any(kind in {"review_comment", "review", "comment"} for kind, _ in prior_claims):
+                await asyncio.to_thread(
+                    db.clear_pr_followup_observation,
+                    issue_key_value,
+                    f"feedback_batch:{pr_info.head_sha}",
+                )
+            db.release_pr_followup_items(issue_key_value, delivery_id)
+            _record_skip(db, delivery_id, "pr_followup_recovered_completed")
+            return
     work: PrFollowupWork | None = await collect_pr_followup_work(
         github=github,
         db=db,
@@ -1270,8 +1295,9 @@ async def handle_pr_followup(
         repo=repo_full,
         pr_number=pr_number,
         issue_key_value=issue_key_value,
+        delivery_id=delivery_id,
     )
-    if work is None or not work.has_work:
+    if work is None or (not work.has_work and not prior_claims):
         db.release_pr_followup_items(issue_key_value, delivery_id)
         _record_skip(db, delivery_id, "pr_followup_no_pending_items")
         return
@@ -1349,7 +1375,10 @@ async def handle_pr_followup(
     except Exception as exc:  # noqa: BLE001 - prompt context is best-effort
         log.warning("pr followup thread fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)[:200]})
         thread = ()
-    db.claim_pr_followup_items(issue_key_value, work.item_keys(), delivery_id)
+    current_items = set(work.item_keys())
+    if current_items - prior_claims:
+        db.claim_pr_followup_items(issue_key_value, current_items - prior_claims, delivery_id)
+    all_items = current_items | prior_claims
     try:
         await run_task(
             task_kind="handle_pr_followup",
@@ -1358,15 +1387,21 @@ async def handle_pr_followup(
             pr=pr_info,
             pr_followup=work,
             thread=thread,
+            pr_followup_resumed=bool(prior_claims),
         )
     except BaseException:
         db.release_pr_followup_items(issue_key_value, delivery_id)
         raise
     latest = db.get_event(delivery_id)
     if latest is None or latest.state != "failed":
-        db.mark_pr_followup_items_handled(issue_key_value, work.item_keys())
-        await record_thread_nudges(db, work)
-        await clear_batch_observation(db, work)
+        db.mark_pr_followup_items_handled(issue_key_value, all_items)
+        await record_thread_nudge_items(db, issue_key_value, all_items)
+        if any(kind in {"review_comment", "review", "comment"} for kind, _ in all_items):
+            await asyncio.to_thread(
+                db.clear_pr_followup_observation,
+                issue_key_value,
+                f"feedback_batch:{work.pr.head_sha}",
+            )
     db.release_pr_followup_items(issue_key_value, delivery_id)
 
 

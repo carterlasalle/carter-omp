@@ -343,6 +343,9 @@ async def test_get_repo(proxy_settings: Settings) -> None:
         "default_branch": "main",
         "clone_url": "https://github.com/octo/widget.git",
         "private": False,
+        "allow_merge_commit": True,
+        "allow_squash_merge": True,
+        "allow_rebase_merge": True,
     }
 
 
@@ -658,7 +661,48 @@ async def test_merge_pull_request_requires_capability_and_passes_head_sha(proxy_
     assert allowed.status_code == 200
     assert allowed.json()["merged"] is True
     assert captured["req"].url.path == "/repos/octo/widget/pulls/4/merge"
-    assert json.loads(captured["req"].content) == {"sha": "abc", "merge_method": "merge"}
+    assert json.loads(captured["req"].content) == {"sha": "abc"}
+
+
+async def test_merge_queue_enabled_and_merge_method_pass_through(proxy_settings: Settings) -> None:
+    captured: dict[str, httpx.Request] = {}
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        captured[req.url.path] = req
+        if req.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={"data": {"repository": {"pullRequest": {"isMergeQueueEnabled": True}}}},
+            )
+        if req.url.path == "/repos/octo/widget/pulls/4/merge":
+            return httpx.Response(200, json={"merged": True, "message": "ok", "sha": "abc"})
+        return httpx.Response(404, json={"message": "unexpected"})
+
+    app = _build_app(proxy_settings, gh)
+    async with await _async_client(app) as client:
+        resp = await client.get(
+            "/gh/v1/merge_queue_enabled",
+            params={"repo": "octo/widget", "pr_number": 4},
+            headers=_signed("GET", "/gh/v1/merge_queue_enabled", params={"repo": "octo/widget", "pr_number": 4}),
+        )
+        assert resp.status_code == 200 and resp.json() == {"enabled": True}
+        body = b'{"repo":"octo/widget","number":4,"head_sha":"abc","merge_method":"squash"}'
+        resp = await client.post(
+            "/gh/v1/merge_pull_request",
+            content=body,
+            headers={
+                **_signed(
+                    "POST",
+                    "/gh/v1/merge_pull_request",
+                    body,
+                    run_token=_run_token(pull_request=4, capabilities={"merge_pr"}),
+                ),
+                "Content-Type": "application/json",
+            },
+        )
+        assert resp.status_code == 200
+    sent = json.loads(captured["/repos/octo/widget/pulls/4/merge"].content)
+    assert sent == {"sha": "abc", "merge_method": "squash"}
 
 
 async def test_authenticated_login(proxy_settings: Settings) -> None:

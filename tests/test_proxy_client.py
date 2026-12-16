@@ -1075,6 +1075,8 @@ async def test_pr_state_and_merge_endpoints_round_trip() -> None:
             )
         if path == "/gh/v1/merge_queue":
             return httpx.Response(200, json={"entry": {"state": "QUEUED", "position": 1}})
+        if path == "/gh/v1/merge_queue_enabled":
+            return httpx.Response(200, json={"enabled": True})
         if path == "/gh/v1/merge_pull_request":
             body = json.loads(req.content)
             assert body == {"repo": "octo/widget", "number": 4, "head_sha": "abc"}
@@ -1095,6 +1097,7 @@ async def test_pr_state_and_merge_endpoints_round_trip() -> None:
     assert threads[0].id == "PRRT_1" and threads[0].comments[0].updated_at == "t2"
     entry = await client.get_merge_queue_entry("octo/widget", 4)
     assert entry is not None and entry.position == 1
+    assert await client.is_merge_queue_enabled("octo/widget", 4) is True
     result = await client.merge_pull_request("octo/widget", 4, head_sha="abc")
     assert result.merged and result.sha == "abc"
-    assert len(captured) == 5
+    assert len(captured) == 6

@@ -61,12 +61,16 @@ class CommentInfo:
     updated_at: str = ""
 
 
+# trace:exempt reason=internal-detail
 @dataclass(slots=True, frozen=True)
 class RepoInfo:
     full_name: str
     default_branch: str
     clone_url: str
     private: bool
+    allow_merge_commit: bool = True
+    allow_squash_merge: bool = True
+    allow_rebase_merge: bool = True
 
 
 # trace:v1 id=impl.github-pull-request-info work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
@@ -833,6 +837,22 @@ class GitHubClient:
         )
 
     # trace:v1 id=impl.github-graphql work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def is_merge_queue_enabled(self, repo: str, pr_number: int) -> bool:
+        """Whether the PR base branch requires merging through GitHub's merge queue."""
+        owner, name = _split_repo(repo)
+        query = (
+            "query($owner:String!,$name:String!,$number:Int!){"
+            "repository(owner:$owner,name:$name){pullRequest(number:$number){isMergeQueueEnabled}}}"
+        )
+        try:
+            data = await self.graphql(query, {"owner": owner, "name": name, "number": pr_number})
+        except GitHubError as exc:
+            log.info("merge queue enablement lookup unavailable", extra={"repo": repo, "pr": pr_number, "err": str(exc)[:160]})
+            return False
+        repo_obj = (data.get("data") or {}).get("repository") if isinstance(data, Mapping) else None
+        pr_obj = (repo_obj or {}).get("pullRequest") if isinstance(repo_obj, Mapping) else None
+        return bool(pr_obj.get("isMergeQueueEnabled")) if isinstance(pr_obj, Mapping) else False
+
     async def graphql(self, query: str, variables: Mapping[str, Any]) -> Mapping[str, Any]:
         """Execute one GraphQL query against GitHub's API."""
         data = await self.request("POST", "/graphql", json={"query": query, "variables": dict(variables)})
@@ -844,13 +864,16 @@ class GitHubClient:
         return data
 
     # trace:v1 id=impl.github-merge-pull-request work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
-    async def merge_pull_request(self, repo: str, number: int, *, head_sha: str) -> MergeResultInfo:
-        """Merge a PR only at the supplied head SHA (GitHub re-verifies its own gates)."""
-        data = await self.request(
-            "PUT",
-            f"/repos/{repo}/pulls/{number}/merge",
-            json={"sha": head_sha, "merge_method": "merge"},
-        )
+    async def merge_pull_request(
+        self, repo: str, number: int, *, head_sha: str, merge_method: str | None = None
+    ) -> MergeResultInfo:
+        """Merge a PR at the supplied head SHA; omit method for merge-queue branches."""
+        if merge_method not in (None, "merge", "squash", "rebase"):
+            raise ValueError(f"unsupported merge_method: {merge_method!r}")
+        request: dict[str, str] = {"sha": head_sha}
+        if merge_method is not None:
+            request["merge_method"] = merge_method
+        data = await self.request("PUT", f"/repos/{repo}/pulls/{number}/merge", json=request)
         payload = data if isinstance(data, Mapping) else {}
         return MergeResultInfo(
             merged=bool(payload.get("merged")),
@@ -1259,12 +1282,16 @@ def _release_from_payload(data: Mapping[str, Any]) -> ReleaseInfo:
     )
 
 
+# trace:exempt reason=internal-detail
 def _repo_from_payload(data: Mapping[str, Any]) -> RepoInfo:
     return RepoInfo(
         full_name=str(data["full_name"]),
         default_branch=str(data["default_branch"]),
         clone_url=str(data["clone_url"]),
         private=bool(data.get("private", False)),
+        allow_merge_commit=bool(data.get("allow_merge_commit", True)),
+        allow_squash_merge=bool(data.get("allow_squash_merge", True)),
+        allow_rebase_merge=bool(data.get("allow_rebase_merge", True)),
     )
 
 

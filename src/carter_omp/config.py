@@ -329,6 +329,10 @@ class Settings(BaseSettings):
     # Merge-ready turns merge only when a human approved the current head and
     # every gate is green; disable this to keep merge-ready as detection only.
     pr_merge_ready_enabled: bool = Field(True, alias="CARTER_OMP_PR_MERGE_READY_ENABLED")
+    # Preferred merge method for gh_merge_pr: auto (first method the repo allows),
+    # or an explicit merge/squash/rebase. Ignored when the base branch uses a
+    # merge queue (the queue picks the method and GitHub rejects a custom one).
+    pr_merge_method: str = Field("auto", alias="CARTER_OMP_PR_MERGE_METHOD")
     # Retention for webhooks that never triggered anything. Every delivery is
     # stored with its full payload, including the ones the trigger policy drops
     # (label noise, workflow_run storms) — 32k rows and ~800 MB on the VPS.

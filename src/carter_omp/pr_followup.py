@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -301,6 +302,7 @@ async def collect_pr_followup_work(
     pr_number: int,
     issue_key_value: str,
     now: datetime | None = None,
+    delivery_id: str | None = None,
 ) -> PrFollowupWork | None:
     """Return the unhandled follow-up items on a bot-authored open PR.
 
@@ -316,6 +318,16 @@ async def collect_pr_followup_work(
         return None
     handled = await asyncio.to_thread(db.pr_followup_handled_keys, issue_key_value)
     observations = await asyncio.to_thread(db.pr_followup_observations, issue_key_value)
+    claims = await asyncio.to_thread(db.claimed_pr_followup_items, issue_key_value)
+
+    # trace:exempt reason=internal-detail
+    def claimed_elsewhere(kind: str, key: str) -> bool:
+        owner = claims.get((kind, key))
+        if owner is None:
+            return False
+        # A watcher sweep (no delivery) must not pick up anything already
+        # dispatched; a retrying event may resume only its own claims.
+        return delivery_id is None or owner != delivery_id
 
     comments_task = github.list_comments(repo, pr_number)
     review_comments_task = github.list_review_comments(repo, pr_number)
@@ -353,11 +365,11 @@ async def collect_pr_followup_work(
     is_behind = pr.mergeable_state.lower() == "behind"
     if is_conflict:
         conflict_key = f"{pr.head_sha}:{pr.base_ref}"
-        if ("conflict", conflict_key) not in handled:
+        if ("conflict", conflict_key) not in handled and not claimed_elsewhere("conflict", conflict_key):
             work.conflict_key = conflict_key
     elif is_behind:
         behind_key = f"{pr.head_sha}:{pr.base_ref}"
-        if ("behind", behind_key) not in handled:
+        if ("behind", behind_key) not in handled and not claimed_elsewhere("behind", behind_key):
             work.behind_key = behind_key
 
     # -- feedback: humans batch for 120s, bot inline review comments dispatch immediately.
@@ -378,7 +390,7 @@ async def collect_pr_followup_work(
         if thread is not None and thread.is_resolved and not _is_edited(review_comment):
             continue
         key = ("review_comment", _revision_key(review_comment))
-        if key in handled:
+        if key in handled or claimed_elsewhere(*key):
             continue
         (bot_feedback if _is_bot(review_comment.author, settings) else human_feedback).append((key[0], review_comment))
 
@@ -393,7 +405,7 @@ async def collect_pr_followup_work(
             continue
         if is_benign_reviewer_comment(review.author, review.body, settings=settings):
             continue
-        if ("review", str(review.id)) in handled:
+        if ("review", str(review.id)) in handled or claimed_elsewhere("review", str(review.id)):
             continue
         human_feedback.append(("review", review))
 
@@ -404,7 +416,7 @@ async def collect_pr_followup_work(
             continue
         if is_benign_reviewer_comment(issue_comment.author, issue_comment.body, settings=settings):
             continue
-        if ("comment", _revision_key(issue_comment)) in handled:
+        if ("comment", _revision_key(issue_comment)) in handled or claimed_elsewhere("comment", _revision_key(issue_comment)):
             continue
         human_feedback.append(("comment", issue_comment))
 
@@ -440,7 +452,7 @@ async def collect_pr_followup_work(
     has_failed_ci = bool(check_summary.failed) or (not checks and bool(failing_runs))
     if has_failed_ci:
         ci_key = f"{pr.head_sha}:{ci_sig}"
-        if ("ci", ci_key) not in handled:
+        if ("ci", ci_key) not in handled and not claimed_elsewhere("ci", ci_key):
             debounce_key = f"ci_debounce:{ci_key}"
             first_seen = _parse_time(observations.get(debounce_key))
             if first_seen is None:
@@ -462,7 +474,7 @@ async def collect_pr_followup_work(
         if missing:
             names = ",".join(missing)
             missing_key = f"{pr.head_sha}:{names}"
-            if ("missing_check", missing_key) not in handled:
+            if ("missing_check", missing_key) not in handled and not claimed_elsewhere("missing_check", missing_key):
                 obs_key = f"missing_checks:{missing_key}"
                 first_seen = _parse_time(observations.get(obs_key))
                 if first_seen is None:
@@ -481,7 +493,7 @@ async def collect_pr_followup_work(
     removal_obs = f"queue_removed_at:{pr.head_sha}"
     if queue_entry is not None:
         work.queue_entry = queue_entry
-        if ("queue_entered", queue_key) not in handled:
+        if ("queue_entered", queue_key) not in handled and not claimed_elsewhere("queue_entered", queue_key):
             work.queue_entered_key = queue_key
         await asyncio.to_thread(db.set_pr_followup_observation, issue_key_value, queue_obs, "present")
         if observations.get(removal_obs):
@@ -496,7 +508,7 @@ async def collect_pr_followup_work(
                 await asyncio.to_thread(db.set_pr_followup_observation, issue_key_value, removal_obs, removed_at_raw)
                 observations[removal_obs] = removed_at_raw
             removal_key = f"{pr.head_sha}:{removed_at_raw}"
-            if ("queue_removed", removal_key) not in handled:
+            if ("queue_removed", removal_key) not in handled and not claimed_elsewhere("queue_removed", removal_key):
                 work.queue_removed_key = removal_key
             else:
                 await asyncio.to_thread(db.set_pr_followup_observation, issue_key_value, queue_obs, "absent")
@@ -534,7 +546,7 @@ async def collect_pr_followup_work(
                 if (current - last_nudged).total_seconds() < wait:
                     continue
             item_key = f"{thread.id}:{count}"
-            if ("thread_nudge", item_key) in handled:
+            if ("thread_nudge", item_key) in handled or claimed_elsewhere("thread_nudge", item_key):
                 continue
             work.open_threads.append(
                 OpenThreadNudge(thread=thread, item_key=item_key, nudge_count=count, newest_at=newest)
@@ -574,7 +586,7 @@ async def collect_pr_followup_work(
         )
         if not blockers:
             merge_key = f"{pr.head_sha}:{pr.base_ref}"
-            if ("merge_ready", merge_key) not in handled:
+            if ("merge_ready", merge_key) not in handled and not claimed_elsewhere("merge_ready", merge_key):
                 review_summary = summarize_reviews(
                     reviews,
                     head_sha=pr.head_sha,
@@ -599,15 +611,35 @@ async def _empty_tuple() -> tuple[str, ...]:
 # trace:v1 id=impl.pr-followup-record-thread-nudges work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
 async def record_thread_nudges(db: Database, work: PrFollowupWork, *, now: datetime | None = None) -> None:
     """Advance backoff state for open-thread reminders delivered by a completed turn."""
+    await record_thread_nudge_items(db, work.issue_key, work.item_keys(), now=now)
+
+
+# trace:v1 id=impl.pr-followup-record-thread-nudge-items work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+async def record_thread_nudge_items(
+    db: Database,
+    issue_key: str,
+    items: Iterable[tuple[str, str]],
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Advance thread-nudge backoff from claimed/handled `(kind, item_key)` pairs."""
     current = now or datetime.now(UTC)
-    for nudge in work.open_threads:
-        obs_key = f"thread_nudge:{nudge.thread.id}"
-        next_count = nudge.nudge_count + 1
+    for kind, key in items:
+        if kind != "thread_nudge":
+            continue
+        thread_id, sep, count_raw = key.rpartition(":")
+        if not sep or not thread_id:
+            continue
+        try:
+            count = int(count_raw)
+        except ValueError:
+            continue
+        obs_key = f"thread_nudge:{thread_id}"
         await asyncio.to_thread(
             db.set_pr_followup_observation,
-            work.issue_key,
+            issue_key,
             obs_key,
-            json.dumps({"count": next_count, "last": _iso(current)}, separators=(",", ":")),
+            json.dumps({"count": count + 1, "last": _iso(current)}, separators=(",", ":")),
         )
 
 

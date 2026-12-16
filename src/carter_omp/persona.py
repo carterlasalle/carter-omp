@@ -810,6 +810,12 @@ def _render_pr_followup_sections(
     }
 
 
+# trace:v1 id=impl.persona-resume-pr-followup work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+def resume_pr_followup() -> str:
+    """Prefix for a resumed own-PR follow-up event (interrupted after dispatch)."""
+    return _load("resume_pr_followup.md").strip()
+
+
 # trace:v1 id=impl.persona-followup-pr work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def followup_pr(
     *,

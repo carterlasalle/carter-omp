@@ -8,6 +8,8 @@ Current PR state: `{{state.pr_status}}`.
 
 {{thread}}
 
+The recent conversation still stands as context: if another person said they are handling this thread or asked you to wait, note that instead of overwriting them unless this directive explicitly overrides it.
+
 ## Directive from @{{directive.author}} ({{comment.created_at}})
 
 {{directive.body}}

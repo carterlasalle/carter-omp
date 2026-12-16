@@ -524,3 +524,26 @@ def test_rules_render_static_contract() -> None:
     assert "repository data for repository work only" in out
     assert "Never silence a failure" in out
     assert "gh_merge_pr" not in out  # static rules, not tool-specific
+
+
+def test_comment_and_directive_prompts_carry_handling_guard() -> None:
+    follow = persona.followup_comment(
+        repo=_Repo(),
+        issue=_Issue(),
+        comment=_Comment(body="please change this"),
+        workspace=_Workspace(),
+        pr_status="PR #1080 is open",
+        pr_number=1080,
+        thread=(ThreadMessage(kind="comment", author="alice", body="I am handling this", created_at="t"),),
+    )
+    assert "handling this thread" in follow
+    assert "do not push" in follow
+    directive = persona.kickoff_directive(
+        repo=_Repo(),
+        issue=_Issue(),
+        workspace=_Workspace(),
+        directive=DirectiveInfo(body="apply fix Y", author="can1357", thread=()),
+    )
+    assert "respect that unless this directive explicitly overrides it" in directive
+    kickoff = persona.kickoff(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), thread=(), candidates=[])
+    assert "do not comment, push, or open a PR" in kickoff

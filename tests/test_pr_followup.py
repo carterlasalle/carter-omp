@@ -854,3 +854,138 @@ async def test_watcher_resnapshots_merge_ready_before_dispatch(
     )
     assert await pool._watch_open_prs_once() == 0  # noqa: SLF001
     assert gh.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_collect_honors_dispatch_claims_per_delivery(db: Database, settings: Settings) -> None:
+    settings.reviewer_bots_raw = "sourcery-ai"
+    gh = _FollowupGitHub(
+        pr=_pr(),
+        review_comments=[ReviewCommentInfo(20, "sourcery-ai[bot]", "Fix this", "src/a.py", 10, "t")],
+    )
+    db.claim_pr_followup_items("octo/widget#42", [("review_comment", "20")], "delivery-old")
+    watcher = await collect_pr_followup_work(
+        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9, issue_key_value="octo/widget#42"
+    )
+    assert watcher is not None and watcher.review_comments == []
+    owner = await collect_pr_followup_work(
+        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
+        issue_key_value="octo/widget#42", delivery_id="delivery-old",
+    )
+    assert owner is not None and [c.id for c in owner.review_comments] == [20]
+    other = await collect_pr_followup_work(
+        github=gh, db=db, settings=settings, repo="octo/widget", pr_number=9,
+        issue_key_value="octo/widget#42", delivery_id="delivery-new",
+    )
+    assert other is not None and other.review_comments == []
+
+
+@pytest.mark.asyncio
+async def test_handle_pr_followup_finalizes_completed_crash_recovery_without_rerun(
+    db: Database, settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings.reviewer_bots_raw = "sourcery-ai"
+    db.upsert_issue(
+        key="octo/widget#9", repo="octo/widget", number=9, state="opened",
+        branch="carter-omp/abc12345/fix-it", pr_number=9,
+    )
+    gh = _FollowupGitHub(
+        pr=_pr(),
+        review_comments=[ReviewCommentInfo(20, "sourcery-ai[bot]", "Fix", "src/a.py", 10, "t")],
+    )
+    db.record_event(
+        delivery_id="d-recover-done",
+        event_type="pr_watch",
+        repo="octo/widget",
+        issue_key="octo/widget#9",
+        payload={"action": "followup"},
+        state="queued",
+    )
+    claimed_event = db.claim_next_event()
+    assert claimed_event is not None and claimed_event.delivery_id == "d-recover-done"
+    db.claim_pr_followup_items("octo/widget#9", [("review_comment", "20")], "d-recover-done")
+    db.log_tool_call(issue_key="octo/widget#9", tool="gh_post_comment", args={"body": "done"}, result={"id": 1})
+
+    called: list[Any] = []
+
+    async def _must_not_run(**kwargs: Any) -> None:
+        called.append(kwargs)
+
+    monkeypatch.setattr(tasks, "run_task", _must_not_run)
+    sandbox = FakeSandbox(natives_cache=None, ensure_workspace=lambda **kwargs: _workspace(tmp_path))
+    await tasks.handle_pr_followup(
+        settings=settings,
+        db=db,
+        github=gh,
+        sandbox=sandbox,
+        git_transport=LocalGitTransport(token=None),
+        payload={"repository": {"full_name": "octo/widget"}, "pull_request": {"number": 9}},
+        delivery_id="d-recover-done",
+    )
+    assert called == []
+    assert ("review_comment", "20") in db.pr_followup_handled_keys("octo/widget#9")
+    assert db.claimed_pr_followup_items("octo/widget#9") == {}
+    event_row = db.get_event("d-recover-done")
+    assert event_row is not None and event_row.state == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_handle_pr_followup_resumes_claimed_mid_turn_crash(
+    db: Database, settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings.reviewer_bots_raw = "sourcery-ai"
+    db.upsert_issue(
+        key="octo/widget#9", repo="octo/widget", number=9, state="opened",
+        branch="carter-omp/abc12345/fix-it", pr_number=9,
+    )
+    gh = _FollowupGitHub(
+        pr=_pr(),
+        review_comments=[ReviewCommentInfo(20, "sourcery-ai[bot]", "Fix", "src/a.py", 10, "t")],
+    )
+    db.record_event(
+        delivery_id="d-recover-mid",
+        event_type="pr_watch",
+        repo="octo/widget",
+        issue_key="octo/widget#9",
+        payload={"action": "followup"},
+        state="queued",
+    )
+    assert db.claim_next_event() is not None
+    db.claim_pr_followup_items("octo/widget#9", [("review_comment", "20")], "d-recover-mid")
+    captured: list[dict[str, Any]] = []
+
+    async def _stub_run_task(**kwargs: Any) -> None:
+        captured.append(kwargs)
+
+    monkeypatch.setattr(tasks, "run_task", _stub_run_task)
+    sandbox = FakeSandbox(natives_cache=None, ensure_workspace=lambda **kwargs: _workspace(tmp_path))
+    await tasks.handle_pr_followup(
+        settings=settings,
+        db=db,
+        github=gh,
+        sandbox=sandbox,
+        git_transport=LocalGitTransport(token=None),
+        payload={"repository": {"full_name": "octo/widget"}, "pull_request": {"number": 9}},
+        delivery_id="d-recover-mid",
+    )
+    assert len(captured) == 1
+    assert captured[0]["pr_followup_resumed"] is True
+    assert [c.id for c in captured[0]["pr_followup"].review_comments] == [20]
+    assert db.claimed_pr_followup_items("octo/widget#9") == {}
+    assert ("review_comment", "20") in db.pr_followup_handled_keys("octo/widget#9")
+
+
+def test_redact_secrets_patterns_and_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from carter_omp.redaction import redact_secrets
+
+    monkeypatch.setenv("CARTER_OMP_TEST_SECRET_TOKEN", "super-secret-value-12345")
+    text = (
+        "token ghp_" + "a" * 30 + " and bearer " + "b" * 24 + " and super-secret-value-12345 "
+        "and https://user:pass@example.com/path"
+    )
+    cleaned = redact_secrets(text)
+    assert "ghp_" not in cleaned
+    assert "super-secret-value-12345" not in cleaned
+    assert "bearer " + "b" * 24 not in cleaned
+    assert "user:pass@" not in cleaned
+    assert "[REDACTED]" in cleaned

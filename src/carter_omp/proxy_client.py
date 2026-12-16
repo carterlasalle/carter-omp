@@ -293,6 +293,13 @@ class GitHubProxyClient:
             position=position if isinstance(position, int) else None,
         )
 
+    # trace:v1 id=impl.proxy-client-merge-queue-enabled work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def is_merge_queue_enabled(self, repo: str, pr_number: int) -> bool:
+        data = await self._request(
+            "GET", "/gh/v1/merge_queue_enabled", params={"repo": repo, "pr_number": pr_number}
+        )
+        return bool(data.get("enabled")) if isinstance(data, dict) else False
+
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]:
         data = await self._request(
             "GET",
@@ -397,12 +404,13 @@ class GitHubProxyClient:
         return _pr_from(data)
 
     # trace:v1 id=impl.proxy-client-merge-pull-request work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
-    async def merge_pull_request(self, repo: str, number: int, *, head_sha: str) -> MergeResultInfo:
-        data = await self._request(
-            "POST",
-            "/gh/v1/merge_pull_request",
-            json_body={"repo": repo, "number": number, "head_sha": head_sha},
-        )
+    async def merge_pull_request(
+        self, repo: str, number: int, *, head_sha: str, merge_method: str | None = None
+    ) -> MergeResultInfo:
+        payload: dict[str, Any] = {"repo": repo, "number": number, "head_sha": head_sha}
+        if merge_method is not None:
+            payload["merge_method"] = merge_method
+        data = await self._request("POST", "/gh/v1/merge_pull_request", json_body=payload)
         payload = data if isinstance(data, dict) else {}
         return MergeResultInfo(
             merged=bool(payload.get("merged")),
@@ -774,6 +782,7 @@ def _release_from(data: Any) -> ReleaseInfo:
     )
 
 
+# trace:exempt reason=internal-detail
 def _repo_from(data: Any) -> RepoInfo:
     if not isinstance(data, dict):
         raise GitHubError(500, "proxy returned malformed repo payload")
@@ -782,6 +791,9 @@ def _repo_from(data: Any) -> RepoInfo:
         default_branch=str(data["default_branch"]),
         clone_url=str(data["clone_url"]),
         private=bool(data.get("private", False)),
+        allow_merge_commit=bool(data.get("allow_merge_commit", True)),
+        allow_squash_merge=bool(data.get("allow_squash_merge", True)),
+        allow_rebase_merge=bool(data.get("allow_rebase_merge", True)),
     )
 
 

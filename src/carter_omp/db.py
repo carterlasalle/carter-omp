@@ -1088,6 +1088,7 @@ class Database:
                 (delivery_id,),
             )
 
+    # trace:v1 id=impl.db-reset-stuck-running work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
     def reset_stuck_running(self, *, max_retries: int, retry_delay_seconds: Callable[[int], float]) -> int:
         """Resolve running deliveries at boot, budgeting only abrupt orchestrator exits."""
         with self._txn() as conn:
@@ -1110,6 +1111,11 @@ class Database:
                     "WHERE delivery_id=?",
                     (state, crash_count, error, available_at, finished_at, row["delivery_id"]),
                 )
+                if state == "failed":
+                    conn.execute(
+                        "DELETE FROM pr_followup_dispatches WHERE delivery_id=?",
+                        (row["delivery_id"],),
+                    )
             return resumed + len(crashed)
 
     def list_events(self, *, limit: int = 50) -> list[EventRow]:
@@ -1340,6 +1346,31 @@ class Database:
                 (delivery_id,),
             ).fetchone()
         return str(row["finished_at"]) if row is not None and row["finished_at"] else None
+
+    # trace:v1 id=impl.db-event-started-at work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def event_started_at(self, delivery_id: str) -> str | None:
+        """Return when an event was claimed, used to detect completed side effects on recovery."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT started_at FROM events WHERE delivery_id=?",
+                (delivery_id,),
+            ).fetchone()
+        return str(row["started_at"]) if row is not None and row["started_at"] else None
+
+    # trace:v1 id=impl.db-tool-call-since work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def successful_tool_call_since(self, issue_key: str, tools: Iterable[str], since: str) -> bool:
+        """Whether one of `tools` succeeded on this issue at/after `since`."""
+        names = [str(tool) for tool in tools if tool]
+        if not names:
+            return False
+        placeholders = ",".join("?" * len(names))
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT 1 FROM tool_calls WHERE issue_key=? AND error IS NULL AND ts >= ? "
+                f"AND tool IN ({placeholders}) LIMIT 1",
+                (issue_key, since, *names),
+            ).fetchone()
+        return row is not None
 
     def get_event(self, delivery_id: str) -> EventRow | None:
         with self._lock:

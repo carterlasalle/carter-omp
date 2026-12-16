@@ -650,8 +650,38 @@ def test_graphql_review_threads_merge_queue_and_merge() -> None:
     assert threads[0].id == "T1" and threads[0].is_outdated and threads[0].comments[0].updated_at == "t2"
     entry = _run_async(client.get_merge_queue_entry("octo/widget", 4))
     assert entry is not None and entry.position == 3
-    merged = _run_async(client.merge_pull_request("octo/widget", 4, head_sha="abc"))
+    merged = _run_async(client.merge_pull_request("octo/widget", 4, head_sha="abc", merge_method="squash"))
     assert merged.merged is True
     merge_call = calls[-1]
     assert merge_call[0] == "PUT"
-    assert merge_call[2] == {"sha": "abc", "merge_method": "merge"}
+    assert merge_call[2] == {"sha": "abc", "merge_method": "squash"}
+
+
+def test_repo_merge_flags_and_merge_queue_enabled() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "octo/widget",
+                    "default_branch": "main",
+                    "clone_url": "https://github.com/octo/widget.git",
+                    "private": False,
+                    "allow_merge_commit": False,
+                    "allow_squash_merge": True,
+                    "allow_rebase_merge": False,
+                },
+            )
+        if request.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={"data": {"repository": {"pullRequest": {"isMergeQueueEnabled": True}}}},
+            )
+        return httpx.Response(404, json={"message": "not found"})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    repo = _run_async(client.get_repo("octo/widget"))
+    assert repo.allow_merge_commit is False
+    assert repo.allow_squash_merge is True
+    assert repo.allow_rebase_merge is False
+    assert _run_async(client.is_merge_queue_enabled("octo/widget", 4)) is True

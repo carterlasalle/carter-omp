@@ -39,6 +39,7 @@ from carter_omp.issue_index import entry_state, parse_search_query
 from carter_omp.manual_triage import ManualTriageConflict, enqueue_manual_triage
 from carter_omp.pr_followup import is_bot_account
 from carter_omp.pr_gates import merge_blockers
+from carter_omp.redaction import redact_secrets
 from carter_omp.sandbox import (
     GitTransport,
     Workspace,
@@ -483,6 +484,35 @@ def _phase(bindings: ToolBindings, phase: str, detail: str = "") -> None:
 # trace:v1 id=impl.host-tools-raise-command work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _raise_command(message: str) -> NoReturn:
     raise RpcCommandError(message, error=message)
+
+
+# GitHub's own limits are 65,536 characters for an issue/PR/review body and
+# comment, and 256 for a title. Stay at the exact body cap because GitHub
+# rejects one character over.
+MAX_GITHUB_BODY_CHARS = 65_536
+MAX_GITHUB_TITLE_CHARS = 256
+
+
+# trace:v1 id=impl.host-tools-github-text-guard work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _guard_github_text(
+    bindings: ToolBindings,
+    tool: str,
+    args: Mapping[str, Any],
+    field: str,
+    text: str,
+    *,
+    limit: int,
+) -> tuple[str, bool]:
+    """Scrub secrets and enforce GitHub's field length before an external write."""
+    cleaned = redact_secrets(text)
+    if len(cleaned) > limit:
+        msg = (
+            f"{tool} {field} is {len(cleaned)} characters, over GitHub's {limit} character limit; "
+            "summarize it and put long logs/details in a file or link."
+        )
+        _audit(bindings, tool, args, error=msg)
+        _raise_command(msg)
+    return cleaned, cleaned != text
 
 
 # trace:v1 id=impl.host-tools-execute-adapter work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
@@ -1540,6 +1570,9 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
         target_number = bindings.default_comment_number
         if isinstance(args.get("number"), int):
             target_number = int(args["number"])
+        body, redacted = _guard_github_text(
+            bindings, "gh_post_comment", args, "body", body, limit=MAX_GITHUB_BODY_CHARS
+        )
         # If this comment answers the originating question issue, append the
         # 👎-to-keep-open suffix so the auto-close scheduler has a reaction
         # surface to consult.
@@ -1548,6 +1581,13 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
         if schedule_close is not None:
             body_to_post = f"{body.rstrip()}\n\n{persona.question_autoclose_suffix(schedule_close)}"
         body_to_post = f"{body_to_post.rstrip()}{_footer_suffix(bindings)}"
+        if len(body_to_post) > MAX_GITHUB_BODY_CHARS:
+            msg = (
+                f"gh_post_comment body with footer is {len(body_to_post)} characters, over GitHub's "
+                f"{MAX_GITHUB_BODY_CHARS} character limit; shorten the comment."
+            )
+            _audit(bindings, "gh_post_comment", args, error=msg)
+            _raise_command(msg)
         try:
             comment_id, deduped = _post_comment_idempotent(
                 bindings, target_number, body_to_post, logical_prefix="comment"
@@ -1558,6 +1598,8 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
         audit_result: dict[str, Any] = {"comment_id": comment_id}
         if deduped:
             audit_result["deduped"] = True
+        if redacted:
+            audit_result["redacted"] = True
         if schedule_close is not None:
             scheduled_at = _schedule_autoclose(
                 bindings,
@@ -2239,6 +2281,12 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command("gh_open_pr requires a non-empty 'title'.")
         if not isinstance(body, str) or not body.strip():
             _raise_command("gh_open_pr requires a non-empty 'body'.")
+        title, title_redacted = _guard_github_text(
+            bindings, "gh_open_pr", args, "title", title, limit=MAX_GITHUB_TITLE_CHARS
+        )
+        body, body_redacted = _guard_github_text(
+            bindings, "gh_open_pr", args, "body", body, limit=MAX_GITHUB_BODY_CHARS
+        )
         for required in ("## Repro", "## Cause", "## Fix", "## Verification"):
             if required not in body:
                 _raise_command(
@@ -2274,6 +2322,13 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         if policy is not None:
             _require_verification_receipt(bindings, policy, stage="open PR")
             body = f"{body.rstrip()}\n{_receipt_block(bindings)}"
+        if len(body) > MAX_GITHUB_BODY_CHARS:
+            msg = (
+                f"gh_open_pr body with footer is {len(body)} characters, over GitHub's "
+                f"{MAX_GITHUB_BODY_CHARS} character limit; summarize the PR body."
+            )
+            _audit(bindings, "gh_open_pr", args, error=msg)
+            _raise_command(msg)
         # Make sure the branch is pushed (idempotent) using the same preflight as gh_push_branch.
         _guarded_push_branch(bindings, args, "gh_open_pr", bindings.workspace.branch)
         base = _publish_base(bindings, args)
@@ -2325,6 +2380,8 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         result: dict[str, Any] = {"pr_number": pr.number, "url": pr.html_url}
         if needs_info_label_cleared:
             result["cleared_needs_info"] = True
+        if title_redacted or body_redacted:
+            result["redacted"] = True
         _audit(bindings, "gh_open_pr", args, result=result)
         return f"opened #{pr.number}: {pr.html_url}"
 
@@ -2378,6 +2435,12 @@ def _build_create_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command("gh_create_issue requires a non-empty 'title'.")
         if not isinstance(body, str) or not body.strip():
             _raise_command("gh_create_issue requires 'body': what is broken, where, and the evidence.")
+        title, title_redacted = _guard_github_text(
+            bindings, "gh_create_issue", args, "title", title, limit=MAX_GITHUB_TITLE_CHARS
+        )
+        body, body_redacted = _guard_github_text(
+            bindings, "gh_create_issue", args, "body", body, limit=MAX_GITHUB_BODY_CHARS
+        )
         repo = str(args.get("repo") or bindings.repo.full_name).strip()
         labels = args.get("labels")
         if labels is None:
@@ -2405,7 +2468,10 @@ def _build_create_issue(bindings: ToolBindings) -> HostTool[Any, Any]:
         else:
             number = getattr(result, "number", None)
             created = True
-        _audit(bindings, "gh_create_issue", args, result={"repo": repo, "number": number})
+        audit: dict[str, Any] = {"repo": repo, "number": number}
+        if title_redacted or body_redacted:
+            audit["redacted"] = True
+        _audit(bindings, "gh_create_issue", args, result=audit)
         if not created:
             return f"already tracked as {repo}#{number}; add evidence there instead of filing again."
         return f"filed {repo}#{number}"
@@ -2502,6 +2568,10 @@ def _build_merge_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         if not isinstance(skip_raw, list) or not all(isinstance(item, str) and item.strip() for item in skip_raw):
             _raise_command("gh_merge_pr 'skip_optional_checks' must be an array of check names.")
         skip_names = [item.strip() for item in skip_raw]
+        method_arg = args.get("merge_method")
+        if method_arg is not None:
+            if not isinstance(method_arg, str) or method_arg not in {"merge", "squash", "rebase"}:
+                _raise_command("gh_merge_pr 'merge_method' must be merge, squash, or rebase.")
         repo = bindings.repo.full_name
         settings = bindings.settings
         assert settings is not None
@@ -2513,6 +2583,36 @@ def _build_merge_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                 _raise_command(
                     f"gh_merge_pr refused: head moved (expected {head_sha[:12]}, PR is {pr.head_sha[:12]})."
                 )
+            repo_info = _run_coro(bindings.loop, bindings.github.get_repo(repo))
+            queue_enabled = _run_coro(bindings.loop, bindings.github.is_merge_queue_enabled(repo, target_number))
+            merge_method: str | None = None
+            if not queue_enabled:
+                preferred = method_arg or settings.pr_merge_method.strip().lower() or "auto"
+                if preferred not in {"auto", "merge", "squash", "rebase"}:
+                    msg = f"gh_merge_pr refused: unsupported merge method {preferred!r}."
+                    _audit(bindings, "gh_merge_pr", args, error=msg)
+                    _raise_command(msg)
+                allowed = [
+                    name
+                    for name, ok in (
+                        ("merge", repo_info.allow_merge_commit),
+                        ("squash", repo_info.allow_squash_merge),
+                        ("rebase", repo_info.allow_rebase_merge),
+                    )
+                    if ok
+                ]
+                if preferred == "auto":
+                    if not allowed:
+                        msg = "gh_merge_pr refused: repository does not allow merge, squash, or rebase."
+                        _audit(bindings, "gh_merge_pr", args, error=msg)
+                        _raise_command(msg)
+                    merge_method = allowed[0]
+                else:
+                    if preferred not in allowed:
+                        msg = f"gh_merge_pr refused: repository does not allow merge method {preferred}."
+                        _audit(bindings, "gh_merge_pr", args, error=msg)
+                        _raise_command(msg)
+                    merge_method = preferred
             checks = _run_coro(bindings.loop, bindings.github.list_check_runs(repo, pr.head_sha))
             required = _run_coro(bindings.loop, bindings.github.get_required_checks(repo, pr.base_ref))
             required_blocked = [name for name in skip_names if name in set(required)]
@@ -2547,7 +2647,9 @@ def _build_merge_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                 _raise_command(msg)
             result = _run_coro(
                 bindings.loop,
-                bindings.github.merge_pull_request(repo, target_number, head_sha=pr.head_sha),
+                bindings.github.merge_pull_request(
+                    repo, target_number, head_sha=pr.head_sha, merge_method=merge_method
+                ),
             )
         except GitHubError as exc:
             _audit(bindings, "gh_merge_pr", args, error=str(exc))
@@ -2560,8 +2662,20 @@ def _build_merge_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
         )
         outcome = "merged" if result.merged else "enqueued"
         detail = f" ({result.message})" if result.message else ""
-        _audit(bindings, "gh_merge_pr", args, result={"merged": result.merged, "sha": result.sha, "message": result.message})
-        return f"{outcome} {repo}#{target_number} at {pr.head_sha[:12]}{detail}"
+        _audit(
+            bindings,
+            "gh_merge_pr",
+            args,
+            result={
+                "merged": result.merged,
+                "sha": result.sha,
+                "message": result.message,
+                "merge_method": merge_method,
+                "queue": bool(queue_enabled),
+            },
+        )
+        queue_suffix = " (merge queue)" if queue_enabled else f" via {merge_method}"
+        return f"{outcome} {repo}#{target_number} at {pr.head_sha[:12]}{queue_suffix}{detail}"
 
     return host_tool(
         name="gh_merge_pr",
@@ -2581,6 +2695,11 @@ def _build_merge_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "type": "array",
                     "items": {"type": "string"},
                     "description": persona.host_tool_parameter_description("gh_merge_pr", "skip_optional_checks"),
+                },
+                "merge_method": {
+                    "type": "string",
+                    "enum": ["merge", "squash", "rebase"],
+                    "description": persona.host_tool_parameter_description("gh_merge_pr", "merge_method"),
                 },
             },
             "required": ["head_sha"],
@@ -2740,7 +2859,14 @@ def _build_mark_unable(bindings: ToolBindings) -> HostTool[Any, Any]:
             diagnosis=diagnosis,
             info_needed=needed,
         )
+        body, redacted = _guard_github_text(
+            bindings, "mark_unable_to_reproduce", args, "comment", body, limit=MAX_GITHUB_BODY_CHARS
+        )
         body = f"{body.rstrip()}{_footer_suffix(bindings)}"
+        if len(body) > MAX_GITHUB_BODY_CHARS:
+            msg = f"mark_unable_to_reproduce comment is over GitHub's {MAX_GITHUB_BODY_CHARS} character limit."
+            _audit(bindings, "mark_unable_to_reproduce", args, error=msg)
+            _raise_command(msg)
         try:
             comment = _run_coro(
                 bindings.loop,
@@ -2750,6 +2876,8 @@ def _build_mark_unable(bindings: ToolBindings) -> HostTool[Any, Any]:
             _audit(bindings, "mark_unable_to_reproduce", args, error=str(exc))
             _raise_command(f"GitHub rejected comment: {exc.status} {exc.message}")
         result: dict[str, Any] = {"comment_id": comment.id, "state": "needs_info"}
+        if redacted:
+            result["redacted"] = True
         try:
             labels = _run_coro(
                 bindings.loop,
@@ -3102,6 +3230,7 @@ def _default_branch_commit(bindings: ToolBindings, ref: str) -> str | None:
     return sha if on_default.returncode == 0 else None
 
 
+# trace:v1 id=impl.host-tools-close-duplicate work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
     """Close the originating issue because another issue/PR tracks it or a commit already fixed it.
 
@@ -3116,6 +3245,7 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
         _audit(bindings, "gh_close_duplicate", args, error=message)
         _raise_command(message)
 
+    # trace:exempt reason=internal-detail
     def execute(args: dict[str, Any]) -> str:
         bindings.require(Capability.COMMENT, "gh_close_duplicate", args)
         if bindings.inbound_is_pr:
@@ -3127,6 +3257,9 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
         body = args.get("body")
         if not isinstance(body, str) or not body.strip():
             refuse(args, "gh_close_duplicate requires a non-empty 'body'.")
+        body, redacted = _guard_github_text(
+            bindings, "gh_close_duplicate", args, "body", body, limit=MAX_GITHUB_BODY_CHARS
+        )
         duplicate_of = args.get("duplicate_of")
         fixed_in = args.get("fixed_in")
         # Placeholder `0` / "" count as absent: some models fill every property.
@@ -3173,6 +3306,9 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
             )
 
         comment_body = persona.duplicate_close_comment(header=header, body=body.strip())
+        comment_body, _ = _guard_github_text(
+            bindings, "gh_close_duplicate", args, "comment", comment_body, limit=MAX_GITHUB_BODY_CHARS
+        )
         try:
             comment = _run_coro(bindings.loop, bindings.github.post_comment(repo, issue.number, comment_body))
         except GitHubError as exc:
@@ -3188,7 +3324,10 @@ def _build_close_duplicate(bindings: ToolBindings) -> HostTool[Any, Any]:
                 "Do not call gh_close_duplicate again; the maintainer will close it.",
             )
         bindings.db.set_issue_classification(bindings.issue_key, "duplicate")
-        _audit(bindings, "gh_close_duplicate", args, result={"comment_id": comment.id, "reason": reason})
+        audit_result: dict[str, Any] = {"comment_id": comment.id, "reason": reason}
+        if redacted:
+            audit_result["redacted"] = True
+        _audit(bindings, "gh_close_duplicate", args, result=audit_result)
         return f"#{issue.number} closed as {reason} ({header}); comment id={comment.id}. Nothing else to do."
 
     return host_tool(
@@ -3419,7 +3558,9 @@ def _review_comment_to_payload(comment: Any) -> dict[str, Any]:
     return payload
 
 
+# trace:v1 id=impl.host-tools-pr-review-comment work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _build_pr_review_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
+    # trace:exempt reason=internal-detail
     def execute(args: dict[str, Any]) -> str:
         _require_review_mode(bindings, "pr_review_comment", args)
         path = args.get("path")
@@ -3437,6 +3578,9 @@ def _build_pr_review_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
             msg = "pr_review_comment requires a non-empty 'body'."
             _audit(bindings, "pr_review_comment", args, error=msg)
             _raise_command(msg)
+        body, redacted = _guard_github_text(
+            bindings, "pr_review_comment", args, "body", body, limit=MAX_GITHUB_BODY_CHARS
+        )
         side = str(args.get("side") or "RIGHT")
         if side not in ("RIGHT", "LEFT"):
             msg = "pr_review_comment 'side' must be RIGHT or LEFT."
@@ -3652,6 +3796,9 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
             msg = "submit_pr_review requires a non-empty 'body'."
             _audit(bindings, "submit_pr_review", args, error=msg)
             _raise_command(msg)
+        body, body_redacted = _guard_github_text(
+            bindings, "submit_pr_review", args, "body", body, limit=MAX_GITHUB_BODY_CHARS
+        )
         # The review's evidence belongs to the head `fetch_pr` showed. If the
         # PR moved since, findings would anchor to code nobody reviewed; make
         # the agent re-fetch rather than publish a stale verdict (audit 8).
@@ -3676,7 +3823,15 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "re-run fetch_pr and review the new head before submitting."
                 )
         staged = bindings.db.list_staged_review_comments(bindings.issue_key)
-        comments: list[Mapping[str, Any]] = [_review_comment_to_payload(comment) for comment in staged]
+        comments: list[Mapping[str, Any]] = []
+        for comment in staged:
+            payload = _review_comment_to_payload(comment)
+            clean_body, _ = _guard_github_text(
+                bindings, "submit_pr_review", args, "inline comment", str(payload.get("body") or ""),
+                limit=MAX_GITHUB_BODY_CHARS,
+            )
+            payload["body"] = clean_body
+            comments.append(payload)
         # commit_id is only needed by Forgejo to anchor inline review comments.
         # GitHub's reviews endpoint ignores it, so skip the extra API call.
         commit_id: str | None = None
@@ -3721,8 +3876,27 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
                 if dropped:
                     body += "\n\n## Not anchored to diff"
                     for c in dropped:
-                        body += f"\n- **`{c.path}:{c.line}`** — {c.body}"
-                    comments = [_review_comment_to_payload(c) for c in filtered]
+                        clean_drop, _ = _guard_github_text(
+                            bindings, "submit_pr_review", args, "inline comment", str(c.body),
+                            limit=MAX_GITHUB_BODY_CHARS,
+                        )
+                        body += f"\n- **`{c.path}:{c.line}`** — {clean_drop}"
+                    comments = []
+                    for c in filtered:
+                        payload = _review_comment_to_payload(c)
+                        clean_body, _ = _guard_github_text(
+                            bindings, "submit_pr_review", args, "inline comment", str(payload.get("body") or ""),
+                            limit=MAX_GITHUB_BODY_CHARS,
+                        )
+                        payload["body"] = clean_body
+                        comments.append(payload)
+        if len(body) > MAX_GITHUB_BODY_CHARS:
+            msg = (
+                f"submit_pr_review body is {len(body)} characters, over GitHub's "
+                f"{MAX_GITHUB_BODY_CHARS} character limit; summarize the review."
+            )
+            _audit(bindings, "submit_pr_review", args, error=msg)
+            _raise_command(msg)
         dropped_anchors = [f"{c.path}:{c.line}" for c in dropped]
         try:
             review = _run_coro(
@@ -3807,6 +3981,7 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
                 "dropped": dropped_anchors,
                 "cleared": cleared,
                 "event": "COMMENT",
+                **({"redacted": True} if body_redacted else {}),
             },
         )
         if dropped:
