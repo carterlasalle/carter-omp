@@ -24,8 +24,10 @@ from carter_omp.github_client import (
 from carter_omp.pr_followup import (
     PrFollowupWork,
     attach_ci_failure_dossier,
+    clear_batch_observation,
     collect_pr_followup_work,
     is_bot_account,
+    record_thread_nudges,
 )
 from carter_omp.sandbox import GitTransport, SandboxManager
 from carter_omp.worker import DirectiveInfo, ReleaseTaskContext, TaskInputs, ThreadMessage, run_task
@@ -169,6 +171,7 @@ async def _fetch_thread(
                     author=c.author,
                     body=c.body,
                     created_at=c.created_at,
+                    updated_at=c.updated_at,
                 )
             )
     except GitHubError as exc:
@@ -186,6 +189,7 @@ async def _fetch_thread(
                         created_at=r.created_at,
                         path=r.path,
                         line=r.line,
+                        updated_at=r.updated_at,
                     )
                 )
         except GitHubError as exc:
@@ -689,7 +693,12 @@ async def review_pr(
         natives_cache=sandbox.natives_cache,
         trigger=_trigger_from_payload(payload),
     )
-    await run_task(task_kind="review_pr", inputs=inputs, pr_number=pr_number, pr=pr)
+    try:
+        review_thread = await _fetch_thread(github, repo_full, pr_number, is_pr=True)
+    except Exception as exc:  # noqa: BLE001 - context is best-effort
+        log.warning("review_pr thread fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)[:200]})
+        review_thread = ()
+    await run_task(task_kind="review_pr", inputs=inputs, pr_number=pr_number, pr=pr, thread=review_thread)
     # A review is one-shot; `reviewing` means "a review run is in flight". Left
     # set, it outlived the run and every later mention on the PR was dropped
     # (personal_website#64) while the dashboard showed a review that never
@@ -885,6 +894,7 @@ async def handle_comment(
     await run_task(task_kind="handle_comment", inputs=inputs, comment=comment, directive=directive, thread=thread)
 
 
+# trace:v1 id=impl.tasks-handle-review work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
 async def handle_review(
     *,
     settings: Settings,
@@ -977,11 +987,17 @@ async def handle_review(
         natives_cache=sandbox.natives_cache,
         trigger=_trigger_from_payload(payload),
     )
+    try:
+        review_thread = await _fetch_thread(github, repo_full, pr_number, is_pr=True)
+    except Exception as exc:  # noqa: BLE001 - context is best-effort
+        log.warning("handle_review thread fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)[:200]})
+        review_thread = ()
     await run_task(
         task_kind="handle_review",
         inputs=inputs,
         pr_number=pr_number,
         review_payload=review_payload,
+        thread=review_thread,
     )
 
 
@@ -1240,9 +1256,11 @@ async def handle_pr_followup(
         issue_key_value = issue_row.key
     if issue_row is not None:
         if issue_row.state in ("merged", "closed", "abandoned"):
+            db.release_pr_followup_items(issue_key_value, delivery_id)
             _record_skip(db, delivery_id, "pr_followup_pr_finalized")
             return
         if issue_row.branch and issue_row.branch.startswith("review/pr-"):
+            db.release_pr_followup_items(issue_key_value, delivery_id)
             _record_skip(db, delivery_id, "pr_followup_review_workspace")
             return
     work: PrFollowupWork | None = await collect_pr_followup_work(
@@ -1254,6 +1272,7 @@ async def handle_pr_followup(
         issue_key_value=issue_key_value,
     )
     if work is None or not work.has_work:
+        db.release_pr_followup_items(issue_key_value, delivery_id)
         _record_skip(db, delivery_id, "pr_followup_no_pending_items")
         return
     await attach_ci_failure_dossier(work, github)
@@ -1270,6 +1289,7 @@ async def handle_pr_followup(
         raise
     existing_branch = issue_row.branch if issue_row is not None and issue_row.branch else pr_info.head_ref
     if not existing_branch:
+        db.release_pr_followup_items(issue_key_value, delivery_id)
         _record_skip(db, delivery_id, "pr_followup_missing_branch")
         return
     workspace = await _run_workspace_op(
@@ -1322,16 +1342,32 @@ async def handle_pr_followup(
         natives_cache=sandbox.natives_cache,
         trigger=_trigger_from_payload(payload),
     )
-    await run_task(
-        task_kind="handle_pr_followup",
-        inputs=inputs,
-        pr_number=pr_number,
-        pr=pr_info,
-        pr_followup=work,
-    )
+    # Recent human conversation is part of every machine event: a person may
+    # have said they are handling the PR or asked the agent to wait.
+    try:
+        thread = await _fetch_thread(github, repo_full, pr_number, is_pr=True)
+    except Exception as exc:  # noqa: BLE001 - prompt context is best-effort
+        log.warning("pr followup thread fetch failed", extra={"repo": repo_full, "pr": pr_number, "err": str(exc)[:200]})
+        thread = ()
+    db.claim_pr_followup_items(issue_key_value, work.item_keys(), delivery_id)
+    try:
+        await run_task(
+            task_kind="handle_pr_followup",
+            inputs=inputs,
+            pr_number=pr_number,
+            pr=pr_info,
+            pr_followup=work,
+            thread=thread,
+        )
+    except BaseException:
+        db.release_pr_followup_items(issue_key_value, delivery_id)
+        raise
     latest = db.get_event(delivery_id)
     if latest is None or latest.state != "failed":
         db.mark_pr_followup_items_handled(issue_key_value, work.item_keys())
+        await record_thread_nudges(db, work)
+        await clear_batch_observation(db, work)
+    db.release_pr_followup_items(issue_key_value, delivery_id)
 
 
 async def cleanup_workspace(

@@ -37,6 +37,8 @@ from carter_omp.github_backend import GitHubBackend
 from carter_omp.github_client import GitHubError, IssueInfo, PullRequestFileInfo, RepoInfo
 from carter_omp.issue_index import entry_state, parse_search_query
 from carter_omp.manual_triage import ManualTriageConflict, enqueue_manual_triage
+from carter_omp.pr_followup import is_bot_account
+from carter_omp.pr_gates import merge_blockers
 from carter_omp.sandbox import (
     GitTransport,
     Workspace,
@@ -2478,6 +2480,116 @@ def _build_request_review(bindings: ToolBindings) -> HostTool[Any, Any]:
     )
 
 
+# ---------- gh_merge_pr ----------
+# trace:v1 id=impl.host-tools-merge-pr work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+def _build_merge_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
+    """Merge the session's own PR after re-verifying every merge gate at head."""
+
+    # trace:exempt reason=internal-detail
+    def execute(args: dict[str, Any]) -> str:
+        bindings.require(Capability.MERGE_PR, "gh_merge_pr", args)
+        if bindings.review_mode:
+            _raise_command("refusing to merge: PR review worktrees are read-only.")
+        head_sha = args.get("head_sha")
+        if not isinstance(head_sha, str) or not head_sha.strip():
+            _raise_command("gh_merge_pr requires the current 'head_sha' from the PR status.")
+        target_number = bindings.default_comment_number
+        if isinstance(args.get("number"), int):
+            target_number = int(args["number"])
+        if not bindings.inbound_is_pr:
+            _raise_command("gh_merge_pr only works on the session's own PR follow-up.")
+        skip_raw = args.get("skip_optional_checks") or []
+        if not isinstance(skip_raw, list) or not all(isinstance(item, str) and item.strip() for item in skip_raw):
+            _raise_command("gh_merge_pr 'skip_optional_checks' must be an array of check names.")
+        skip_names = [item.strip() for item in skip_raw]
+        repo = bindings.repo.full_name
+        settings = bindings.settings
+        assert settings is not None
+        try:
+            pr = _run_coro(bindings.loop, bindings.github.get_pull_request(repo, target_number))
+            if not is_bot_account(pr.author, settings.bot_login):
+                _raise_command("gh_merge_pr only merges PRs opened by this bot.")
+            if pr.head_sha != head_sha:
+                _raise_command(
+                    f"gh_merge_pr refused: head moved (expected {head_sha[:12]}, PR is {pr.head_sha[:12]})."
+                )
+            checks = _run_coro(bindings.loop, bindings.github.list_check_runs(repo, pr.head_sha))
+            required = _run_coro(bindings.loop, bindings.github.get_required_checks(repo, pr.base_ref))
+            required_blocked = [name for name in skip_names if name in set(required)]
+            if required_blocked:
+                msg = "gh_merge_pr refused: required checks can never be skipped: " + ", ".join(required_blocked)
+                _audit(bindings, "gh_merge_pr", args, error=msg)
+                _raise_command(msg)
+            known_checks = {check.name for check in checks}
+            unknown_skip = [name for name in skip_names if name not in known_checks]
+            if unknown_skip:
+                msg = "gh_merge_pr refused: skip_optional_checks names unknown checks: " + ", ".join(unknown_skip)
+                _audit(bindings, "gh_merge_pr", args, error=msg)
+                _raise_command(msg)
+            reviews = _run_coro(bindings.loop, bindings.github.list_pr_reviews(repo, target_number))
+            try:
+                threads = _run_coro(bindings.loop, bindings.github.get_review_threads(repo, target_number))
+            except GitHubError as exc:
+                _raise_command(f"gh_merge_pr refused: could not verify review threads ({exc.status} {exc.message}).")
+            blockers = merge_blockers(
+                pr,
+                checks=checks,
+                required_checks=required,
+                reviews=reviews,
+                threads=threads,
+                bot_login=settings.bot_login,
+                reviewer_bots=settings.reviewer_bots,
+                skip_optional_checks=skip_names,
+            )
+            if blockers:
+                msg = "gh_merge_pr refused: " + "; ".join(blockers)
+                _audit(bindings, "gh_merge_pr", args, error=msg)
+                _raise_command(msg)
+            result = _run_coro(
+                bindings.loop,
+                bindings.github.merge_pull_request(repo, target_number, head_sha=pr.head_sha),
+            )
+        except GitHubError as exc:
+            _audit(bindings, "gh_merge_pr", args, error=str(exc))
+            _raise_command(f"GitHub refused merge: {exc.status} {exc.message}")
+        # A merge request (direct or queued) settles the merge-ready and
+        # queue-entry notifications for this head/base pair.
+        bindings.db.mark_pr_followup_items_handled(
+            bindings.issue_key,
+            [("merge_ready", f"{pr.head_sha}:{pr.base_ref}"), ("queue_entered", f"{pr.head_sha}:{pr.base_ref}")],
+        )
+        outcome = "merged" if result.merged else "enqueued"
+        detail = f" ({result.message})" if result.message else ""
+        _audit(bindings, "gh_merge_pr", args, result={"merged": result.merged, "sha": result.sha, "message": result.message})
+        return f"{outcome} {repo}#{target_number} at {pr.head_sha[:12]}{detail}"
+
+    return host_tool(
+        name="gh_merge_pr",
+        description=persona.host_tool_description("gh_merge_pr"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "head_sha": {
+                    "type": "string",
+                    "description": persona.host_tool_parameter_description("gh_merge_pr", "head_sha"),
+                },
+                "number": {
+                    "type": "integer",
+                    "description": persona.host_tool_parameter_description("gh_merge_pr", "number"),
+                },
+                "skip_optional_checks": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": persona.host_tool_parameter_description("gh_merge_pr", "skip_optional_checks"),
+                },
+            },
+            "required": ["head_sha"],
+            "additionalProperties": False,
+        },
+        execute=_tool_execute(execute),
+    )
+
+
 # ---------- repro_record ----------
 def _build_repro_record(bindings: ToolBindings) -> HostTool[Any, Any]:
     def execute(args: dict[str, Any]) -> str:
@@ -4459,6 +4571,8 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
         tools.append(_build_open_pr(bindings))
     if Capability.REQUEST_REVIEW in caps:
         tools.append(_build_request_review(bindings))
+    if Capability.MERGE_PR in caps:
+        tools.append(_build_merge_pr(bindings))
     if Capability.CREATE_ISSUE in caps:
         tools.append(_build_create_issue(bindings))
     if Capability.REPORT_UPSTREAM in caps:

@@ -12,10 +12,13 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 from carter_omp.github_client import (
+    CheckRunInfo,
     CommentInfo,
     IssueIndexEntry,
     IssueInfo,
     IssueSummary,
+    MergeQueueEntryInfo,
+    MergeResultInfo,
     PullRequestFileInfo,
     PullRequestInfo,
     PullRequestReviewInfo,
@@ -23,6 +26,7 @@ from carter_omp.github_client import (
     ReleaseInfo,
     RepoInfo,
     ReviewCommentInfo,
+    ReviewThreadInfo,
     WorkflowJobInfo,
     WorkflowRunInfo,
 )
@@ -46,6 +50,14 @@ class GitHubBackend(Protocol):
     async def list_closing_pull_requests(self, repo: str, number: int) -> tuple[int, ...]: ...
 
     async def get_pull_request(self, repo: str, number: int) -> PullRequestInfo: ...
+    # trace:exempt reason=internal-detail
+    async def list_check_runs(self, repo: str, ref: str) -> list[CheckRunInfo]: ...
+    # trace:exempt reason=internal-detail
+    async def get_required_checks(self, repo: str, branch: str) -> tuple[str, ...]: ...
+    # trace:exempt reason=internal-detail
+    async def get_review_threads(self, repo: str, pr_number: int) -> list[ReviewThreadInfo]: ...
+    # trace:exempt reason=internal-detail
+    async def get_merge_queue_entry(self, repo: str, pr_number: int) -> MergeQueueEntryInfo | None: ...
 
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]: ...
 
@@ -107,6 +119,9 @@ class GitHubBackend(Protocol):
         draft: bool = False,
         maintainer_can_modify: bool = True,
     ) -> PullRequestInfo: ...
+
+    # trace:exempt reason=internal-detail
+    async def merge_pull_request(self, repo: str, number: int, *, head_sha: str) -> MergeResultInfo: ...
 
     async def request_reviewers(
         self,

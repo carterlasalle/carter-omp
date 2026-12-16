@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -6038,3 +6039,270 @@ def test_filter_drops_comments_on_files_without_a_patch() -> None:
     anchorable, dropped = _filter_anchorable_comments(staged, files)
     assert [c.path for c in anchorable] == ["code.py"]
     assert [c.path for c in dropped] == ["empty.lock"]
+
+
+# -------- gh_merge_pr ------------------------------------------------------
+
+
+def _merge_pr_json(*, head_sha: str = "abc123", state: str = "open", draft: bool = False, mergeable_state: str = "clean") -> dict[str, Any]:
+    return {
+        "number": 4,
+        "html_url": "https://github.com/octo/widget/pull/4",
+        "user": {"login": "carter_omp-bot"},
+        "head": {"ref": "carter-omp/abc12345/fix", "sha": head_sha, "repo": {"full_name": "octo/widget"}},
+        "base": {"ref": "main", "sha": "base999"},
+        "state": state,
+        "title": "Fix it",
+        "body": "body",
+        "draft": draft,
+        "mergeable": True,
+        "mergeable_state": mergeable_state,
+    }
+
+
+def _merge_pr_bindings(
+    db: Database, tmp_path: Path, settings: Settings, handler: Any, *, capabilities: frozenset[Capability] | None = None
+) -> tuple[ToolBindings, asyncio.AbstractEventLoop, threading.Thread]:
+    bindings, loop, thread = _bindings(db, tmp_path, httpx.MockTransport(handler))
+    return (
+        ToolBindings(
+            db=bindings.db,
+            github=bindings.github,
+            git_transport=bindings.git_transport,
+            repo=bindings.repo,
+            issue=bindings.issue,
+            workspace=bindings.workspace,
+            loop=bindings.loop,
+            author_name=bindings.author_name,
+            author_email=bindings.author_email,
+            settings=settings,
+            inbound_thread_number=4,
+            inbound_is_pr=True,
+            capabilities=capabilities or (ALL_CAPS | {Capability.MERGE_PR}),
+        ),
+        loop,
+        thread,
+    )
+
+
+def test_gh_merge_pr_merges_after_verifying_every_gate(
+    db: Database, tmp_path: Path, settings: Settings
+) -> None:
+    calls: list[tuple[str, str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
+        if request.url.path == "/repos/octo/widget/pulls/4" and request.method == "GET":
+            return httpx.Response(200, json=_merge_pr_json())
+        if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
+            return httpx.Response(
+                200,
+                json={"check_runs": [{"id": 1, "name": "test", "status": "completed", "conclusion": "success"}]},
+            )
+        if request.url.path == "/repos/octo/widget/rules/branches/main":
+            return httpx.Response(
+                200,
+                json=[{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}],
+            )
+        if request.url.path == "/repos/octo/widget/pulls/4/reviews":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 7,
+                        "user": {"login": "alice"},
+                        "body": "lgtm",
+                        "state": "APPROVED",
+                        "submitted_at": "t",
+                        "commit_id": "abc123",
+                    }
+                ],
+            )
+        if request.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}},
+            )
+        if request.url.path == "/repos/octo/widget/pulls/4/merge" and request.method == "PUT":
+            return httpx.Response(200, json={"merged": True, "message": "Merged", "sha": "abc123"})
+        return httpx.Response(404, json={"message": f"unexpected {request.method} {request.url.path}"})
+
+    bindings, loop, thread = _merge_pr_bindings(db, tmp_path, settings, handler)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_merge_pr")
+        result = _text(tool.execute({"head_sha": "abc123"}, _ctx()))
+    finally:
+        _stop_loop(loop, thread)
+
+    assert result.startswith("merged octo/widget#4")
+    merge_call = next(c for c in calls if c[1] == "/repos/octo/widget/pulls/4/merge")
+    assert merge_call[0] == "PUT"
+    assert merge_call[2] == {"sha": "abc123", "merge_method": "merge"}
+    assert db.pr_followup_handled_keys("octo/widget#42") == {
+        ("merge_ready", "abc123:main"),
+        ("queue_entered", "abc123:main"),
+    }
+
+
+def test_gh_merge_pr_reports_enqueued_and_refuses_when_gate_fails(
+    db: Database, tmp_path: Path, settings: Settings
+) -> None:
+    def queued_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget/pulls/4":
+            return httpx.Response(200, json=_merge_pr_json())
+        if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
+            return httpx.Response(
+                200,
+                json={"check_runs": [{"id": 1, "name": "test", "status": "completed", "conclusion": "success"}]},
+            )
+        if request.url.path == "/repos/octo/widget/rules/branches/main":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/repos/octo/widget/pulls/4/reviews":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 7,
+                        "user": {"login": "alice"},
+                        "body": "lgtm",
+                        "state": "APPROVED",
+                        "submitted_at": "t",
+                        "commit_id": "abc123",
+                    }
+                ],
+            )
+        if request.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}},
+            )
+        if request.url.path == "/repos/octo/widget/pulls/4/merge":
+            return httpx.Response(200, json={"merged": False, "message": "Pull request successfully queued to merge"})
+        return httpx.Response(404, json={"message": "unexpected"})
+
+    bindings, loop, thread = _merge_pr_bindings(db, tmp_path, settings, queued_handler)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_merge_pr")
+        result = _text(tool.execute({"head_sha": "abc123"}, _ctx()))
+    finally:
+        _stop_loop(loop, thread)
+    assert result.startswith("enqueued octo/widget#4")
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget/pulls/4":
+            return httpx.Response(200, json=_merge_pr_json(mergeable_state="behind"))
+        if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
+            return httpx.Response(
+                200,
+                json={"check_runs": [{"id": 1, "name": "test", "status": "completed", "conclusion": "failure"}]},
+            )
+        if request.url.path == "/repos/octo/widget/rules/branches/main":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/repos/octo/widget/branches/main/protection/required_status_checks":
+            return httpx.Response(404, json={"message": "not protected"})
+        if request.url.path == "/repos/octo/widget/pulls/4/reviews":
+            return httpx.Response(
+                200,
+                json=[{"id": 7, "user": {"login": "alice"}, "body": "", "state": "APPROVED", "commit_id": "oldsha"}],
+            )
+        if request.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviewThreads": {
+                                    "nodes": [
+                                        {
+                                            "id": "T1",
+                                            "isResolved": False,
+                                            "isOutdated": False,
+                                            "path": "a.py",
+                                            "line": 1,
+                                            "comments": {"nodes": []},
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        raise AssertionError("merge must not be called when gates fail")
+
+    bindings, loop, thread = _merge_pr_bindings(db, tmp_path / "b2", settings, failing_handler)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_merge_pr")
+        with pytest.raises(RpcCommandError) as exc:
+            tool.execute({"head_sha": "abc123"}, _ctx())
+    finally:
+        _stop_loop(loop, thread)
+    msg = str(exc.value)
+    assert "behind" in msg and "failing checks" in msg and "no human approval" in msg and "unresolved review thread" in msg
+
+
+def test_gh_merge_pr_requires_capability_and_exact_head(
+    db: Database, tmp_path: Path, settings: Settings
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget/pulls/4":
+            return httpx.Response(200, json=_merge_pr_json(head_sha="newsha"))
+        raise AssertionError("gate reads other than PR must not happen for head mismatch")
+
+    bindings, loop, thread = _merge_pr_bindings(db, tmp_path, settings, handler)
+    try:
+        assert "gh_merge_pr" not in {t.name for t in build(replace(bindings, capabilities=ALL_CAPS))}
+        tool = next(x for x in build(bindings) if x.name == "gh_merge_pr")
+        with pytest.raises(RpcCommandError) as exc:
+            tool.execute({"head_sha": "abc123"}, _ctx())
+    finally:
+        _stop_loop(loop, thread)
+    assert "head moved" in str(exc.value)
+
+
+def test_gh_merge_pr_skips_only_explicit_optional_checks(
+    db: Database, tmp_path: Path, settings: Settings
+) -> None:
+    def make_handler(*, checks_payload: list[dict[str, Any]], rules_payload: list[dict[str, Any]]):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/repos/octo/widget/pulls/4":
+                return httpx.Response(200, json=_merge_pr_json())
+            if request.url.path == "/repos/octo/widget/commits/abc123/check-runs":
+                return httpx.Response(200, json={"check_runs": checks_payload})
+            if request.url.path == "/repos/octo/widget/rules/branches/main":
+                return httpx.Response(200, json=rules_payload)
+            if request.url.path == "/repos/octo/widget/pulls/4/reviews":
+                return httpx.Response(
+                    200,
+                    json=[{"id": 7, "user": {"login": "alice"}, "body": "", "state": "APPROVED", "commit_id": "abc123"}],
+                )
+            if request.url.path == "/graphql":
+                return httpx.Response(200, json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}})
+            if request.url.path == "/repos/octo/widget/pulls/4/merge":
+                return httpx.Response(200, json={"merged": True, "message": "Merged", "sha": "abc123"})
+            return httpx.Response(404, json={"message": "unexpected"})
+        return handler
+
+    checks = [
+        {"id": 1, "name": "test", "status": "completed", "conclusion": "success"},
+        {"id": 2, "name": "ReviewFoundry", "status": "completed", "conclusion": "failure"},
+    ]
+    rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}]
+    bindings, loop, thread = _merge_pr_bindings(db, tmp_path / "ok", settings, make_handler(checks_payload=checks, rules_payload=rules))
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_merge_pr")
+        with pytest.raises(RpcCommandError) as optional_err:
+            tool.execute({"head_sha": "abc123"}, _ctx())
+        assert "failing checks: ReviewFoundry" in str(optional_err.value)
+        assert "merged" in _text(
+            tool.execute({"head_sha": "abc123", "skip_optional_checks": ["ReviewFoundry"]}, _ctx())
+        )
+        with pytest.raises(RpcCommandError) as required_err:
+            tool.execute({"head_sha": "abc123", "skip_optional_checks": ["test"]}, _ctx())
+        with pytest.raises(RpcCommandError) as unknown_err:
+            tool.execute({"head_sha": "abc123", "skip_optional_checks": ["Nope"]}, _ctx())
+    finally:
+        _stop_loop(loop, thread)
+    assert "required checks can never be skipped" in str(required_err.value)
+    assert "unknown checks" in str(unknown_err.value)

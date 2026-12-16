@@ -302,6 +302,22 @@ async def test_fetch_thread_drops_triggering_comment_and_optional_body() -> None
     assert [m.body for m in triage] == ["first", "trigger comment"]
     assert all(m.kind == "comment" for m in triage)
 
+    class _EditedGitHub(_FakeGitHub):
+        async def list_comments(self, repo: str, number: int) -> list[CommentInfo]:
+            del repo, number
+            return [
+                CommentInfo(
+                    id=3,
+                    author="alice",
+                    body="edited text",
+                    created_at="2026-10-01T00:00:00Z",
+                    updated_at="2026-10-02T00:00:00Z",
+                )
+            ]
+
+    edited = await tasks._fetch_thread(_EditedGitHub(), "octo/widget", 1, is_pr=False, include_body=False)
+    assert edited[0].updated_at == "2026-10-02T00:00:00Z"
+
 
 async def test_triage_issue_inlines_existing_comments(db, settings, monkeypatch, tmp_path) -> None:
     """Label-triggered triage passes every comment to the prompt runner."""

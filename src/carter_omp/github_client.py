@@ -51,12 +51,14 @@ class IssueInfo:
     html_url: str = ""
 
 
+# trace:exempt reason=internal-detail
 @dataclass(slots=True, frozen=True)
 class CommentInfo:
     id: int
     author: str
     body: str
     created_at: str
+    updated_at: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -138,6 +140,7 @@ class ReleaseInfo:
     asset_names: tuple[str, ...]
 
 
+# trace:exempt reason=internal-detail
 @dataclass(slots=True, frozen=True)
 class ReviewCommentInfo:
     """In-line PR review comment (attached to a file/line)."""
@@ -148,8 +151,10 @@ class ReviewCommentInfo:
     path: str
     line: int | None
     created_at: str
+    updated_at: str = ""
 
 
+# trace:exempt reason=internal-detail
 @dataclass(slots=True, frozen=True)
 class PullRequestReviewInfo:
     """Top-level PR review (the summary block, not the inline comments)."""
@@ -159,6 +164,65 @@ class PullRequestReviewInfo:
     body: str
     state: str  # APPROVED / CHANGES_REQUESTED / COMMENTED
     submitted_at: str
+    commit_id: str = ""
+
+
+# trace:exempt reason=internal-detail
+@dataclass(slots=True, frozen=True)
+class CheckRunInfo:
+    """One check run or commit status reported on a PR head."""
+
+    id: int
+    name: str
+    status: str
+    conclusion: str | None
+    html_url: str = ""
+
+
+# trace:exempt reason=internal-detail
+@dataclass(slots=True, frozen=True)
+class ReviewThreadCommentInfo:
+    """One comment inside a GitHub review thread."""
+
+    id: int
+    author: str
+    body: str
+    path: str
+    line: int | None
+    created_at: str
+    updated_at: str = ""
+
+
+# trace:exempt reason=internal-detail
+@dataclass(slots=True, frozen=True)
+class ReviewThreadInfo:
+    """A GitHub review thread and whether it is resolved/outdated."""
+
+    id: str
+    is_resolved: bool
+    is_outdated: bool
+    path: str
+    line: int | None
+    comments: tuple[ReviewThreadCommentInfo, ...] = ()
+
+
+# trace:exempt reason=internal-detail
+@dataclass(slots=True, frozen=True)
+class MergeQueueEntryInfo:
+    """A PR's current merge-queue entry."""
+
+    state: str
+    position: int | None = None
+
+
+# trace:exempt reason=internal-detail
+@dataclass(slots=True, frozen=True)
+class MergeResultInfo:
+    """Outcome of a merge request (merged or queued/accepted)."""
+
+    merged: bool
+    message: str = ""
+    sha: str = ""
 
 
 # trace:v1 id=impl.github-self-report-writer work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
@@ -678,6 +742,122 @@ class GitHubClient:
         data = await self.request("GET", f"/repos/{repo}/pulls/{number}")
         return _pr_from_payload(repo, data)
 
+    # trace:v1 id=impl.github-list-check-runs work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def list_check_runs(self, repo: str, ref: str) -> list[CheckRunInfo]:
+        """List the latest check runs reported for a commit."""
+        data = await self.request(
+            "GET",
+            f"/repos/{repo}/commits/{quote(ref, safe='')}/check-runs",
+            params={"per_page": 100, "filter": "latest"},
+        )
+        return [_check_run_from_payload(item) for item in (data or {}).get("check_runs") or []]
+
+    # trace:v1 id=impl.github-required-checks work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def get_required_checks(self, repo: str, branch: str) -> tuple[str, ...]:
+        """Return required status-check names for a branch from rulesets, then protection."""
+        encoded = quote(branch, safe="")
+        names: set[str] = set()
+        try:
+            rules = await self.request("GET", f"/repos/{repo}/rules/branches/{encoded}", params={"per_page": 100})
+            for rule in rules or []:
+                if not isinstance(rule, Mapping) or rule.get("type") != "required_status_checks":
+                    continue
+                params = rule.get("parameters") or {}
+                for item in params.get("required_status_checks") or []:
+                    if isinstance(item, Mapping):
+                        context = item.get("context")
+                        if isinstance(context, str) and context:
+                            names.add(context)
+        except GitHubError as exc:
+            if exc.status not in (403, 404):
+                raise
+        if names:
+            return tuple(sorted(names))
+        try:
+            data = await self.request("GET", f"/repos/{repo}/branches/{encoded}/protection/required_status_checks")
+        except GitHubError as exc:
+            if exc.status in (403, 404):
+                return ()
+            raise
+        payload = data if isinstance(data, Mapping) else {}
+        for item in payload.get("contexts") or []:
+            if isinstance(item, str) and item:
+                names.add(item)
+        for item in payload.get("checks") or []:
+            if isinstance(item, Mapping) and isinstance(item.get("context"), str):
+                names.add(str(item["context"]))
+        return tuple(sorted(names))
+
+    # trace:v1 id=impl.github-review-threads work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def get_review_threads(self, repo: str, pr_number: int) -> list[ReviewThreadInfo]:
+        """List every review thread on a PR, including resolved/outdated flags."""
+        owner, name = _split_repo(repo)
+        query = (
+            "query($owner:String!,$name:String!,$number:Int!){"
+            "repository(owner:$owner,name:$name){pullRequest(number:$number){"
+            "reviewThreads(first:100){nodes{id isResolved isOutdated path line "
+            "comments(first:50){nodes{databaseId author{login} body path line createdAt updatedAt}}"
+            "}}}}}"
+        )
+        data = await self.graphql(query, {"owner": owner, "name": name, "number": pr_number})
+        repo_obj = (data.get("data") or {}).get("repository") if isinstance(data, Mapping) else None
+        pr_obj = (repo_obj or {}).get("pullRequest") if isinstance(repo_obj, Mapping) else None
+        nodes = ((pr_obj or {}).get("reviewThreads") or {}).get("nodes") if isinstance(pr_obj, Mapping) else None
+        return [_review_thread_from_payload(item) for item in nodes or [] if isinstance(item, Mapping)]
+
+    # trace:v1 id=impl.github-merge-queue-entry work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def get_merge_queue_entry(self, repo: str, pr_number: int) -> MergeQueueEntryInfo | None:
+        """Return the PR's merge-queue entry, or None when not queued/unsupported."""
+        owner, name = _split_repo(repo)
+        query = (
+            "query($owner:String!,$name:String!,$number:Int!){"
+            "repository(owner:$owner,name:$name){pullRequest(number:$number){"
+            "isInMergeQueue mergeQueueEntry{state position}}}}}"
+        )
+        try:
+            data = await self.graphql(query, {"owner": owner, "name": name, "number": pr_number})
+        except GitHubError as exc:
+            log.info("merge queue lookup unavailable", extra={"repo": repo, "pr": pr_number, "err": str(exc)[:160]})
+            return None
+        repo_obj = (data.get("data") or {}).get("repository") if isinstance(data, Mapping) else None
+        pr_obj = (repo_obj or {}).get("pullRequest") if isinstance(repo_obj, Mapping) else None
+        if not isinstance(pr_obj, Mapping):
+            return None
+        entry = pr_obj.get("mergeQueueEntry")
+        if not isinstance(entry, Mapping):
+            return None
+        position = entry.get("position")
+        return MergeQueueEntryInfo(
+            state=str(entry.get("state") or ""),
+            position=position if isinstance(position, int) else None,
+        )
+
+    # trace:v1 id=impl.github-graphql work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def graphql(self, query: str, variables: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Execute one GraphQL query against GitHub's API."""
+        data = await self.request("POST", "/graphql", json={"query": query, "variables": dict(variables)})
+        if not isinstance(data, Mapping):
+            raise GitHubError(500, "malformed GraphQL response")
+        errors = data.get("errors")
+        if errors:
+            raise GitHubError(422, f"GraphQL errors: {str(errors)[:400]}")
+        return data
+
+    # trace:v1 id=impl.github-merge-pull-request work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    async def merge_pull_request(self, repo: str, number: int, *, head_sha: str) -> MergeResultInfo:
+        """Merge a PR only at the supplied head SHA (GitHub re-verifies its own gates)."""
+        data = await self.request(
+            "PUT",
+            f"/repos/{repo}/pulls/{number}/merge",
+            json={"sha": head_sha, "merge_method": "merge"},
+        )
+        payload = data if isinstance(data, Mapping) else {}
+        return MergeResultInfo(
+            merged=bool(payload.get("merged")),
+            message=str(payload.get("message") or ""),
+            sha=str(payload.get("sha") or ""),
+        )
+
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]:
         files: list[PullRequestFileInfo] = []
         page = 1
@@ -767,6 +947,7 @@ class GitHubClient:
         data = await self.request("GET", f"/repos/{repo}/issues/{number}/comments", params={"per_page": 100})
         return [_comment_from_payload(item) for item in (data or [])]
 
+    # trace:v1 id=impl.github-list-review-comments work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
     async def list_review_comments(self, repo: str, pr_number: int) -> list[ReviewCommentInfo]:
         """List inline review comments on a PR (the ones attached to a path:line)."""
         data = await self.request(
@@ -789,34 +970,20 @@ class GitHubClient:
                     path=str(item.get("path") or ""),
                     line=line,
                     created_at=str(item.get("created_at") or ""),
+                    updated_at=str(item.get("updated_at") or ""),
                 )
             )
         return out
 
+    # trace:v1 id=impl.github-list-pr-reviews work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
     async def list_pr_reviews(self, repo: str, pr_number: int) -> list[PullRequestReviewInfo]:
-        """List top-level reviews on a PR. Empty-body reviews are skipped — they
-        carry no novel text beyond what the inline comments + merge state convey."""
+        """List every top-level review on a PR, including empty approvals/changes requests."""
         data = await self.request(
             "GET",
             f"/repos/{repo}/pulls/{pr_number}/reviews",
             params={"per_page": 100},
         )
-        out: list[PullRequestReviewInfo] = []
-        for item in data or []:
-            user = item.get("user") or {}
-            body = str(item.get("body") or "").strip()
-            if not body:
-                continue
-            out.append(
-                PullRequestReviewInfo(
-                    id=int(item.get("id") or 0),
-                    author=str(user.get("login") or ""),
-                    body=body,
-                    state=str(item.get("state") or ""),
-                    submitted_at=str(item.get("submitted_at") or item.get("created_at") or ""),
-                )
-            )
-        return out
+        return [_pr_review_from_payload(item) for item in data or [] if isinstance(item, Mapping)]
 
     async def post_comment(self, repo: str, number: int, body: str) -> CommentInfo:
         data = await self.request(
@@ -1119,6 +1286,7 @@ def _issue_from_payload(repo: str, data: Mapping[str, Any]) -> IssueInfo:
     )
 
 
+# trace:exempt reason=internal-detail
 def _pr_review_from_payload(data: Mapping[str, Any]) -> PullRequestReviewInfo:
     user = data.get("user") or {}
     body = str(data.get("body") or "").strip()
@@ -1128,7 +1296,59 @@ def _pr_review_from_payload(data: Mapping[str, Any]) -> PullRequestReviewInfo:
         body=body,
         state=str(data.get("state") or ""),
         submitted_at=str(data.get("submitted_at") or data.get("created_at") or ""),
+        commit_id=str(data.get("commit_id") or ""),
     )
+
+
+# trace:exempt reason=internal-detail
+def _check_run_from_payload(data: Mapping[str, Any]) -> CheckRunInfo:
+    conclusion = data.get("conclusion")
+    return CheckRunInfo(
+        id=int(data.get("id") or 0),
+        name=str(data.get("name") or ""),
+        status=str(data.get("status") or ""),
+        conclusion=str(conclusion) if conclusion is not None else None,
+        html_url=str(data.get("html_url") or data.get("details_url") or ""),
+    )
+
+
+# trace:exempt reason=internal-detail
+def _review_thread_from_payload(data: Mapping[str, Any]) -> ReviewThreadInfo:
+    comments_raw = ((data.get("comments") or {}).get("nodes") if isinstance(data.get("comments"), Mapping) else None) or []
+    comments: list[ReviewThreadCommentInfo] = []
+    for item in comments_raw:
+        if not isinstance(item, Mapping):
+            continue
+        author = item.get("author")
+        line = item.get("line")
+        comments.append(
+            ReviewThreadCommentInfo(
+                id=int(item.get("databaseId") or 0),
+                author=str(author.get("login") or "") if isinstance(author, Mapping) else "",
+                body=str(item.get("body") or ""),
+                path=str(item.get("path") or ""),
+                line=line if isinstance(line, int) else None,
+                created_at=str(item.get("createdAt") or ""),
+                updated_at=str(item.get("updatedAt") or ""),
+            )
+        )
+    line_raw = data.get("line")
+    return ReviewThreadInfo(
+        id=str(data.get("id") or ""),
+        is_resolved=bool(data.get("isResolved")),
+        is_outdated=bool(data.get("isOutdated")),
+        path=str(data.get("path") or (comments[0].path if comments else "")),
+        line=line_raw if isinstance(line_raw, int) else (comments[0].line if comments else None),
+        comments=tuple(comments),
+    )
+
+
+# trace:exempt reason=internal-detail
+def _split_repo(repo: str) -> tuple[str, str]:
+    owner, sep, name = repo.partition("/")
+    if not sep or not owner or not name:
+        raise ValueError(f"repo must be owner/name: {repo!r}")
+    return owner, name
 
 
 def _summary_from_item(repo: str, item: Mapping[str, Any]) -> IssueSummary:
@@ -1240,6 +1460,7 @@ def _pr_from_payload(repo: str, data: Mapping[str, Any]) -> PullRequestInfo:
     )
 
 
+# trace:exempt reason=internal-detail
 def _comment_from_payload(data: Mapping[str, Any]) -> CommentInfo:
     user = data.get("user") or {}
     return CommentInfo(
@@ -1247,6 +1468,7 @@ def _comment_from_payload(data: Mapping[str, Any]) -> CommentInfo:
         author=str(user.get("login") or ""),
         body=str(data.get("body") or ""),
         created_at=str(data.get("created_at") or ""),
+        updated_at=str(data.get("updated_at") or ""),
     )
 
 
@@ -1270,12 +1492,15 @@ def parse_issue_payload(payload: Mapping[str, Any]) -> tuple[RepoInfo, IssueInfo
 __all__ = [
     "ACCEPT",
     "API_VERSION",
+    "CheckRunInfo",
     "CommentInfo",
     "GitHubClient",
     "GitHubError",
     "IssueIndexEntry",
     "IssueInfo",
     "IssueSummary",
+    "MergeQueueEntryInfo",
+    "MergeResultInfo",
     "ReleaseInfo",
     "PullRequestFileInfo",
     "PullRequestInfo",
@@ -1283,6 +1508,8 @@ __all__ = [
     "ReactionInfo",
     "RepoInfo",
     "ReviewCommentInfo",
+    "ReviewThreadCommentInfo",
+    "ReviewThreadInfo",
     "WorkflowJobInfo",
     "WorkflowRunInfo",
     "index_entry_from_issue_object",

@@ -483,6 +483,30 @@ CREATE TABLE IF NOT EXISTS pr_followup_items (
   PRIMARY KEY (issue_key, kind, item_key)
 );
 
+-- Small durable state for the own-PR tracker: CI debounce timestamps,
+-- human-feedback batch deadlines, missing-check first-seen marks, queue
+-- transitions and open-thread reminder backoff.
+CREATE TABLE IF NOT EXISTS pr_followup_observations (
+  issue_key   TEXT NOT NULL,
+  obs_key     TEXT NOT NULL,
+  value       TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (issue_key, obs_key)
+);
+
+-- Per-item dispatch claims written just before a follow-up turn runs and
+-- released if it fails, so a crash/retry neither drops nor re-dispatches work.
+CREATE TABLE IF NOT EXISTS pr_followup_dispatches (
+  issue_key   TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  item_key    TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  claimed_at  TEXT NOT NULL,
+  PRIMARY KEY (issue_key, kind, item_key)
+);
+CREATE INDEX IF NOT EXISTS pr_followup_dispatches_delivery
+  ON pr_followup_dispatches(delivery_id);
+
 CREATE TABLE IF NOT EXISTS solution_entries (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   trigger_desc TEXT NOT NULL,
@@ -1748,6 +1772,99 @@ class Database:
                 """,
                 rows,
             )
+
+    # trace:v1 id=impl.db-pr-followup-observations work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def pr_followup_observations(self, issue_key: str) -> dict[str, str]:
+        """Return the tracker's durable observation map for one PR."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT obs_key, value FROM pr_followup_observations WHERE issue_key=?",
+                (issue_key,),
+            ).fetchall()
+        return {str(r["obs_key"]): str(r["value"]) for r in rows}
+
+    # trace:exempt reason=internal-detail
+    def pr_followup_observation(self, issue_key: str, obs_key: str) -> str | None:
+        """Read one tracker observation value."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM pr_followup_observations WHERE issue_key=? AND obs_key=?",
+                (issue_key, obs_key),
+            ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    # trace:v1 id=impl.db-set-pr-followup-observation work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def set_pr_followup_observation(self, issue_key: str, obs_key: str, value: str) -> None:
+        """Set one tracker observation value."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO pr_followup_observations (issue_key, obs_key, value, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(issue_key, obs_key) DO UPDATE SET
+                  value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (issue_key, obs_key, value, _utcnow()),
+            )
+
+    # trace:exempt reason=internal-detail
+    def clear_pr_followup_observation(self, issue_key: str, obs_key: str) -> None:
+        """Remove one tracker observation."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM pr_followup_observations WHERE issue_key=? AND obs_key=?",
+                (issue_key, obs_key),
+            )
+
+    # trace:v1 id=impl.db-claim-pr-followup-items work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def claim_pr_followup_items(self, issue_key: str, items: Iterable[tuple[str, str]], delivery_id: str) -> None:
+        """Record the per-item dispatch ledger entry as a turn starts."""
+        now = _utcnow()
+        rows = [(issue_key, kind, key, delivery_id, now) for kind, key in items]
+        if not rows:
+            return
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO pr_followup_dispatches (issue_key, kind, item_key, delivery_id, claimed_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(issue_key, kind, item_key) DO UPDATE SET
+                  delivery_id=excluded.delivery_id, claimed_at=excluded.claimed_at
+                """,
+                rows,
+            )
+
+    # trace:v1 id=impl.db-release-pr-followup-items work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def release_pr_followup_items(self, issue_key: str, delivery_id: str) -> None:
+        """Drop dispatch claims for a turn that did not complete."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM pr_followup_dispatches WHERE issue_key=? AND delivery_id=?",
+                (issue_key, delivery_id),
+            )
+
+    # trace:exempt reason=internal-detail
+    def claimed_pr_followup_items(self, issue_key: str) -> dict[tuple[str, str], str]:
+        """Return `(kind, item_key) -> delivery_id` for current claims."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT kind, item_key, delivery_id FROM pr_followup_dispatches WHERE issue_key=?",
+                (issue_key,),
+            ).fetchall()
+        return {(str(r["kind"]), str(r["item_key"])): str(r["delivery_id"]) for r in rows}
+
+    # trace:v1 id=impl.db-active-event-for-issue work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    def has_active_event_for_issue(self, issue_key: str, *, event_type: str | None = None) -> bool:
+        """Whether the issue has any queued/running event (optionally one event type)."""
+        sql = "SELECT 1 FROM events WHERE issue_key=? AND state IN ('queued','running')"
+        params: list[Any] = [issue_key]
+        if event_type is not None:
+            sql += " AND event_type=?"
+            params.append(event_type)
+        sql += " LIMIT 1"
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+        return row is not None
 
     def processed_issue_keys(self, keys: Iterable[str]) -> set[str]:
         """Return the subset of `keys` that have a row in the `issues` table.

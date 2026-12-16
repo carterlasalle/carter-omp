@@ -534,3 +534,124 @@ def test_missing_tag_and_release_return_none() -> None:
     )
     assert _run_async(client.get_tag_sha("octo/widget", "v1.2.3")) is None
     assert _run_async(client.get_release_by_tag("octo/widget", "v1.2.3")) is None
+
+
+def test_check_runs_required_checks_and_reviews_keep_empty_and_commit_id() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo/widget/commits/abc/check-runs":
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {"id": 1, "name": "test", "status": "completed", "conclusion": "success", "html_url": "u"}
+                    ]
+                },
+            )
+        if request.url.path == "/repos/octo/widget/rules/branches/main":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "type": "required_status_checks",
+                        "parameters": {"required_status_checks": [{"context": "test"}, {"context": "lint"}]},
+                    }
+                ],
+            )
+        if request.url.path == "/repos/octo/widget/pulls/4/reviews":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 11,
+                        "user": {"login": "rev"},
+                        "body": "",
+                        "state": "CHANGES_REQUESTED",
+                        "submitted_at": "2026-01-01T00:00:00Z",
+                        "commit_id": "abc",
+                    }
+                ],
+            )
+        return httpx.Response(404, json={"message": "not found"})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    checks = _run_async(client.list_check_runs("octo/widget", "abc"))
+    assert checks[0].name == "test" and checks[0].conclusion == "success"
+    required = _run_async(client.get_required_checks("octo/widget", "main"))
+    assert required == ("lint", "test")
+    reviews = _run_async(client.list_pr_reviews("octo/widget", 4))
+    assert len(reviews) == 1
+    assert reviews[0].body == "" and reviews[0].state == "CHANGES_REQUESTED"
+    assert reviews[0].commit_id == "abc"
+
+
+def test_graphql_review_threads_merge_queue_and_merge() -> None:
+    calls: list[tuple[str, str, dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content or b"{}")
+        calls.append((request.method, request.url.path, body))
+        if request.url.path == "/graphql":
+            query = str(body.get("query") or "")
+            if "reviewThreads" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "reviewThreads": {
+                                        "nodes": [
+                                            {
+                                                "id": "T1",
+                                                "isResolved": False,
+                                                "isOutdated": True,
+                                                "path": "a.py",
+                                                "line": 2,
+                                                "comments": {
+                                                    "nodes": [
+                                                        {
+                                                            "databaseId": 5,
+                                                            "author": {"login": "rev"},
+                                                            "body": "finding",
+                                                            "path": "a.py",
+                                                            "line": 2,
+                                                            "createdAt": "t1",
+                                                            "updatedAt": "t2",
+                                                        }
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "isInMergeQueue": True,
+                                "mergeQueueEntry": {"state": "QUEUED", "position": 3},
+                            }
+                        }
+                    }
+                },
+            )
+        if request.url.path == "/repos/octo/widget/pulls/4/merge":
+            return httpx.Response(200, json={"merged": True, "message": "ok", "sha": "abc"})
+        return httpx.Response(404, json={"message": "not found"})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    threads = _run_async(client.get_review_threads("octo/widget", 4))
+    assert threads[0].id == "T1" and threads[0].is_outdated and threads[0].comments[0].updated_at == "t2"
+    entry = _run_async(client.get_merge_queue_entry("octo/widget", 4))
+    assert entry is not None and entry.position == 3
+    merged = _run_async(client.merge_pull_request("octo/widget", 4, head_sha="abc"))
+    assert merged.merged is True
+    merge_call = calls[-1]
+    assert merge_call[0] == "PUT"
+    assert merge_call[2] == {"sha": "abc", "merge_method": "merge"}

@@ -410,3 +410,109 @@ def test_kickoff_lists_duplicate_candidates_with_state() -> None:
     # Unknown (index not built) must not read as "no duplicates exist".
     unknown = persona.kickoff(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), candidates=None)
     assert "gh_search_issues" in unknown.split("Closest matches", 1)[1].split("---", 1)[0]
+
+
+
+def test_system_prompt_has_github_voice_and_comment_discipline() -> None:
+    out = persona.system_append(
+        repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="carter-omp"
+    )
+    assert "# Voice and comments on GitHub" in out
+    assert "Lead with the point" in out
+    assert "do not comment at all" in out
+    assert "Bot review summaries/status blocks" in out
+    assert "do not push or merge" in out
+
+
+def test_followup_pr_prompt_carries_conversation_and_all_event_actions() -> None:
+    thread = (
+        ThreadMessage(
+            kind="comment",
+            author="alice",
+            body="I am handling this PR, wait please",
+            created_at="2026-05-01T10:00:00Z",
+            updated_at="2026-05-01T10:05:00Z",
+        ),
+    )
+    check = type("Check", (), {"name": "test", "conclusion": "failure", "html_url": "u"})()
+    thread_obj = type(
+        "Thread",
+        (),
+        {
+            "id": "T1",
+            "path": "a.py",
+            "line": 3,
+            "is_resolved": False,
+            "is_outdated": False,
+            "comments": (type("C", (), {"author": "rev", "body": "please fix"})(),),
+        },
+    )()
+    nudge = type("Nudge", (), {"thread": thread_obj})()
+    out = persona.followup_pr(
+        repo=_Repo(),
+        pr=_Pr(number=9, head_sha="abc123"),
+        workspace=_Workspace(),
+        conflict=False,
+        behind=True,
+        review_comments=[],
+        reviews=[],
+        comments=[],
+        ci_failures=[],
+        ci_errors=[],
+        failed_checks=[check],
+        missing_checks=["lint"],
+        open_threads=[nudge],
+        queue_removed=True,
+        merge_ready=True,
+        merge_approvals=["alice"],
+        thread=thread,
+    )
+    assert "I am handling this PR" in out
+    assert "(edited 2026-05-01T10:05:00Z)" in out
+    assert "What a person asked or promised there still stands" in out
+    assert "Leave it to them" in out or "left to them" in out
+    assert "merge `origin/main`" in out
+    assert "test" in out and "lint" in out
+    assert "T1" in out and "please fix" in out
+    assert "removed from the merge queue" in out
+    assert "gh_merge_pr" in out
+    assert "make no code change" in out or "No actionable" in out
+    assert "gh_open_pr" in out
+
+
+def test_review_prompts_include_recent_conversation_and_decision_criteria() -> None:
+    thread = (
+        ThreadMessage(kind="comment", author="alice", body="please check the null path", created_at="t"),
+    )
+    kickoff = persona.kickoff_pr_review(repo=_Repo(), pr=_Pr(number=9), workspace=_Workspace(), thread=thread)
+    assert "Recent PR conversation" in kickoff
+    assert "please check the null path" in kickoff
+    followup = persona.followup_review(
+        repo=_Repo(),
+        workspace=_Workspace(),
+        pr_number=9,
+        comment_author="rev",
+        comment_body="fix this",
+        comment_path="a.py",
+        comment_line_range=":L3",
+        thread=thread,
+    )
+    assert "Recent PR conversation" in followup
+    assert "please check the null path" in followup
+    assert "Decide whether this comment is for you" in followup
+    assert "If nothing is asked" in followup
+
+
+def test_render_thread_marks_edits() -> None:
+    out = persona._render_thread(
+        (
+            ThreadMessage(
+                kind="comment",
+                author="alice",
+                body="new text",
+                created_at="t1",
+                updated_at="t2",
+            ),
+        )
+    )
+    assert "*(edited t2)*" in out

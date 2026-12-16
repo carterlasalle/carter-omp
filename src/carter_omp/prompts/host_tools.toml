@@ -139,6 +139,14 @@ body = "What is broken, where you saw it, and the evidence (file:line, command o
 repo = "Target repo. Defaults to the repo this run works on; only declared dependencies are accepted."
 labels = "Labels to attach. Defaults to [\"carter-omp-finding\"]."
 
+[gh_merge_pr]
+description = "Merge the session's own PR at its current head SHA after the host re-verifies every gate: open/non-draft/mergeable/clean base state, a human approval at that head, all checks terminal green and required checks present, and no unresolved review threads. GitHub's own merge rules run last. Use ONLY when the PR is explicitly merge-ready (not when a person said they will merge it or asked you to wait). On a merge-queue branch the result may be `enqueued`."
+
+[gh_merge_pr.parameters]
+head_sha = "Current PR head commit SHA from the follow-up event or PR status. Refuses if the PR head has moved."
+number = "Optional PR number override; defaults to the inbound PR."
+skip_optional_checks = "Only when a person explicitly asked to skip a slow non-required check: check names to ignore. Required checks are refused; unknown names are refused."
+
 [repro_record]
 description = "Persist a reproduction transcript (command, output, exit code) for the issue."
 

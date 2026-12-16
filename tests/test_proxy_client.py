@@ -1027,3 +1027,74 @@ async def test_release_read_payloads_deserialize() -> None:
     assert log_tail == "failure"
     assert tag_sha == "abc"
     assert release is not None and release.asset_names == ("omp.tar.gz",)
+
+
+@pytest.mark.asyncio
+async def test_pr_state_and_merge_endpoints_round_trip() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured.append(req)
+        path = req.url.path
+        if path == "/gh/v1/check_runs":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": 7, "name": "test", "status": "completed", "conclusion": "failure", "html_url": "u"}
+                    ]
+                },
+            )
+        if path == "/gh/v1/required_checks":
+            return httpx.Response(200, json={"items": ["test", "lint"]})
+        if path == "/gh/v1/review_threads":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "PRRT_1",
+                            "is_resolved": False,
+                            "is_outdated": False,
+                            "path": "a.py",
+                            "line": 3,
+                            "comments": [
+                                {
+                                    "id": 9,
+                                    "author": "rev",
+                                    "body": "fix",
+                                    "path": "a.py",
+                                    "line": 3,
+                                    "created_at": "t",
+                                    "updated_at": "t2",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        if path == "/gh/v1/merge_queue":
+            return httpx.Response(200, json={"entry": {"state": "QUEUED", "position": 1}})
+        if path == "/gh/v1/merge_pull_request":
+            body = json.loads(req.content)
+            assert body == {"repo": "octo/widget", "number": 4, "head_sha": "abc"}
+            return httpx.Response(200, json={"merged": True, "message": "Merged", "sha": "abc"})
+        return httpx.Response(404, json={"message": "unexpected " + path})
+
+    client = GitHubProxyClient(
+        base_url="http://proxy.test",
+        hmac_key=_HMAC,
+        transport=httpx.MockTransport(handler),
+        run_token=_test_run_token(),
+    )
+    checks = await client.list_check_runs("octo/widget", "abc")
+    assert checks[0].name == "test" and checks[0].conclusion == "failure"
+    required = await client.get_required_checks("octo/widget", "main")
+    assert required == ("test", "lint")
+    threads = await client.get_review_threads("octo/widget", 4)
+    assert threads[0].id == "PRRT_1" and threads[0].comments[0].updated_at == "t2"
+    entry = await client.get_merge_queue_entry("octo/widget", 4)
+    assert entry is not None and entry.position == 1
+    result = await client.merge_pull_request("octo/widget", 4, head_sha="abc")
+    assert result.merged and result.sha == "abc"
+    assert len(captured) == 5

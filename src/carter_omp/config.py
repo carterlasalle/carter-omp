@@ -316,6 +316,19 @@ class Settings(BaseSettings):
     # review/CI events; this catches conflicts, failing workflow runs, and
     # unhandled review/issue comments on the bot's own PRs. 0 disables.
     pr_watch_interval_seconds: float = Field(120.0, alias="CARTER_OMP_PR_WATCH_INTERVAL_SECONDS")
+    # Full-state PR tracker timings. A failed check waits this long before
+    # waking a run (so fast reruns don't burn tokens); human feedback batches
+    # briefly while bot inline reviews dispatch immediately; a required check
+    # absent this long is treated as never-starting; unresolved review threads
+    # are revisited after 12h with exponential backoff capped at 7d.
+    pr_ci_debounce_seconds: float = Field(60.0, alias="CARTER_OMP_PR_CI_DEBOUNCE_SECONDS")
+    pr_feedback_batch_seconds: float = Field(120.0, alias="CARTER_OMP_PR_FEEDBACK_BATCH_SECONDS")
+    pr_missing_check_seconds: float = Field(300.0, alias="CARTER_OMP_PR_MISSING_CHECK_SECONDS")
+    pr_open_thread_nudge_seconds: float = Field(43200.0, alias="CARTER_OMP_PR_OPEN_THREAD_NUDGE_SECONDS")
+    pr_open_thread_nudge_cap_seconds: float = Field(604800.0, alias="CARTER_OMP_PR_OPEN_THREAD_NUDGE_CAP_SECONDS")
+    # Merge-ready turns merge only when a human approved the current head and
+    # every gate is green; disable this to keep merge-ready as detection only.
+    pr_merge_ready_enabled: bool = Field(True, alias="CARTER_OMP_PR_MERGE_READY_ENABLED")
     # Retention for webhooks that never triggered anything. Every delivery is
     # stored with its full payload, including the ones the trigger policy drops
     # (label noise, workflow_run storms) — 32k rows and ~800 MB on the VPS.

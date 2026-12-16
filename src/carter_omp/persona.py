@@ -335,8 +335,14 @@ def kickoff(
     )
 
 
-def kickoff_pr_review(*, repo: RepoInfo, pr: PullRequestInfo, workspace: Workspace) -> str:
-    return render(_load("kickoff_pr_review.md"), {"repo": repo, "pr": pr, "workspace": workspace})
+# trace:v1 id=impl.persona-kickoff-pr-review work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def kickoff_pr_review(
+    *, repo: RepoInfo, pr: PullRequestInfo, workspace: Workspace, thread: tuple = ()
+) -> str:
+    return render(
+        _load("kickoff_pr_review.md"),
+        {"repo": repo, "pr": pr, "workspace": workspace, "thread": _render_recent_thread(thread)},
+    )
 
 
 def resume_triage(*, repo: RepoInfo, issue: IssueInfo, workspace: Workspace) -> str:
@@ -389,40 +395,56 @@ def dirty_state_reminder(
     )
 
 
-def _render_thread(messages: tuple) -> str:
-    """Render a `tuple[ThreadMessage, ...]` as a markdown block for prompt embed.
+# trace:exempt reason=internal-detail
+def _thread_entry(m: Any, *, body_limit: int = 1500) -> str:
+    kind = getattr(m, "kind", "comment")
+    author = getattr(m, "author", "") or "unknown"
+    body = _clip_text(str(getattr(m, "body", "") or ""), body_limit)
+    ts = getattr(m, "created_at", "") or ""
+    updated = getattr(m, "updated_at", "") or ""
+    if kind in ("issue_body", "pr_body"):
+        header = f"### @{author} — {'PR body' if kind == 'pr_body' else 'issue body'}"
+    elif kind == "review_comment":
+        path = getattr(m, "path", None)
+        line = getattr(m, "line", None)
+        anchor = f"`{path}`" + (f":L{line}" if isinstance(line, int) else "")
+        header = f"### @{author} — review comment on {anchor}"
+    elif kind == "review":
+        state = getattr(m, "state", None) or "COMMENTED"
+        header = f"### @{author} — review ({state})"
+    else:
+        header = f"### @{author} — comment"
+    if ts:
+        header += f" *({ts})*"
+    if updated and updated != ts:
+        header += f" *(edited {updated})*"
+    return "\n".join([header, "", body.rstrip()])
 
-    Duck-typed: any object with `.kind / .author / .body / .created_at` and
-    optional `.path / .line / .state` works. Kept here (not in worker.py) so
-    persona owns the prompt-shape.
-    """
+
+# trace:exempt reason=internal-detail
+def _render_thread(messages: tuple) -> str:
+    """Render a `tuple[ThreadMessage, ...]` as a markdown block for prompt embed."""
     if not messages:
         return "(no prior conversation)"
-    parts: list[str] = []
-    for m in messages:
-        kind = getattr(m, "kind", "comment")
-        author = getattr(m, "author", "") or "unknown"
-        body = getattr(m, "body", "") or ""
-        ts = getattr(m, "created_at", "") or ""
-        if kind in ("issue_body", "pr_body"):
-            header = f"### @{author} — {'PR body' if kind == 'pr_body' else 'issue body'}"
-        elif kind == "review_comment":
-            path = getattr(m, "path", None)
-            line = getattr(m, "line", None)
-            anchor = f"`{path}`" + (f":L{line}" if isinstance(line, int) else "")
-            header = f"### @{author} — review comment on {anchor}"
-        elif kind == "review":
-            state = getattr(m, "state", None) or "COMMENTED"
-            header = f"### @{author} — review ({state})"
-        else:
-            header = f"### @{author} — comment"
-        if ts:
-            header += f" *({ts})*"
-        parts.append(header)
-        parts.append("")
-        parts.append(body.rstrip())
-        parts.append("")
-    return "\n".join(parts).rstrip()
+    return "\n\n".join(_thread_entry(m) for m in messages).rstrip()
+
+
+# trace:exempt reason=internal-detail
+def _render_recent_thread(messages: tuple, *, max_messages: int = 8, max_chars: int = 6000) -> str:
+    """Render only the latest messages inside a fixed context budget."""
+    if not messages:
+        return "(no prior conversation)"
+    chosen: list[str] = []
+    used = 0
+    for message in reversed(tuple(messages)[-max_messages:]):
+        entry = _thread_entry(message, body_limit=1500)
+        if chosen and used + len(entry) + 2 > max_chars:
+            break
+        chosen.append(entry)
+        used += len(entry) + 2
+    chosen.reverse()
+    text = "\n\n".join(chosen)
+    return text if len(text) <= max_chars else text[-max_chars:]
 
 
 def kickoff_directive(
@@ -521,6 +543,7 @@ def directive(
     )
 
 
+# trace:v1 id=impl.persona-followup-review work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def followup_review(
     *,
     repo: RepoInfo,
@@ -530,6 +553,7 @@ def followup_review(
     comment_body: str,
     comment_path: str,
     comment_line_range: str,
+    thread: tuple = (),
 ) -> str:
     return render(
         _load("followup_review.md"),
@@ -543,6 +567,7 @@ def followup_review(
                 "path": comment_path,
                 "line_range": comment_line_range,
             },
+            "thread": _render_recent_thread(thread),
         },
     )
 
@@ -564,14 +589,38 @@ def _render_pr_followup_sections(
     comments: list[Any],
     ci_failures: list[dict[str, Any]],
     ci_errors: list[str],
+    behind: bool = False,
+    failed_checks: list[Any] | None = None,
+    missing_checks: list[str] | None = None,
+    open_threads: list[Any] | None = None,
+    queue_entry: Any = None,
+    queue_removed: bool = False,
+    merge_ready: bool = False,
+    merge_approvals: list[str] | None = None,
+    thread: tuple = (),
+    base_ref: str = "",
 ) -> dict[str, str]:
+    base = base_ref or "base"
     conflict_section = (
-        "PR currently conflicts with its base branch and cannot merge. Merge/rebase the base branch and resolve all conflicts."
+        "PR currently conflicts with its base branch and cannot merge. "
+        f"Fetch the base, merge `origin/{base}` into this branch, resolve every conflict from both sides, commit, push."
         if conflict
+        else "None."
+    )
+    behind_section = (
+        "The branch is behind its base and the repository requires an up-to-date branch. "
+        f"Merge `origin/{base}` into this branch (linear history is not forced here), resolve any conflicts, "
+        "run the gates, push. The push may dismiss an old approval — say who must re-approve the new head. "
+        "Do not merge in this turn."
+        if behind
         else "None."
     )
 
     ci_parts: list[str] = []
+    for check in failed_checks or []:
+        url = getattr(check, "html_url", "") or ""
+        suffix = f" ([details]({url}))" if url else ""
+        ci_parts.append(f"- Check `{getattr(check, 'name', '')}` — {getattr(check, 'conclusion', '') or 'failed'}{suffix}")
     for run in ci_failures:
         lines = [
             f"### `{run.get('name') or 'workflow'}` — {run.get('conclusion') or 'failed'} "
@@ -591,12 +640,24 @@ def _render_pr_followup_sections(
         ci_parts.append("Notes: " + "; ".join(ci_errors))
     ci_section = "\n\n".join(ci_parts) if ci_parts else "None."
 
+    missing_section = (
+        "Required checks have not reported on this head: " + ", ".join(f"`{name}`" for name in missing_checks)
+        if missing_checks
+        else "None."
+    )
+
     # trace:exempt reason=internal-detail
     def _review_comment_line(comment: Any) -> str:
         line = getattr(comment, "line", None)
         anchor = str(getattr(comment, "path", "") or "") + (f":L{line}" if isinstance(line, int) else "")
+        edited = ""
+        created = str(getattr(comment, "created_at", "") or "")
+        updated = str(getattr(comment, "updated_at", "") or "")
+        if created and updated and updated != created:
+            edited = f" *(edited {updated})*"
         return (
-            f"### @{getattr(comment, 'author', '') or 'unknown'} — `{anchor}` (id {getattr(comment, 'id', 0)})\n\n"
+            f"### @{getattr(comment, 'author', '') or 'unknown'} — `{anchor}` "
+            f"(id {getattr(comment, 'id', 0)}){edited}\n\n"
             f"{_clip_text(str(getattr(comment, 'body', '') or ''))}"
         )
 
@@ -604,27 +665,139 @@ def _render_pr_followup_sections(
 
     # trace:exempt reason=internal-detail
     def _review_line(review: Any) -> str:
+        body = str(getattr(review, "body", "") or "").strip()
+        suffix = f"\n\n{_clip_text(body)}" if body else "\n\n(no text — review requests changes)"
+        commit = str(getattr(review, "commit_id", "") or "")
+        at = f" at `{commit[:12]}`" if commit else ""
         return (
-            f"### @{getattr(review, 'author', '') or 'unknown'} — {getattr(review, 'state', '') or 'COMMENTED'} "
-            f"(id {getattr(review, 'id', 0)})\n\n{_clip_text(str(getattr(review, 'body', '') or ''))}"
+            f"### @{getattr(review, 'author', '') or 'unknown'} — "
+            f"{getattr(review, 'state', '') or 'COMMENTED'}{at} (id {getattr(review, 'id', 0)}){suffix}"
         )
 
     reviews_section = "\n\n".join(_review_line(r) for r in reviews) or "None."
 
     # trace:exempt reason=internal-detail
     def _comment_line(comment: Any) -> str:
+        edited = ""
+        created = str(getattr(comment, "created_at", "") or "")
+        updated = str(getattr(comment, "updated_at", "") or "")
+        if created and updated and updated != created:
+            edited = f" *(edited {updated})*"
         return (
             f"### @{getattr(comment, 'author', '') or 'unknown'} — comment "
-            f"(id {getattr(comment, 'id', 0)})\n\n{_clip_text(str(getattr(comment, 'body', '') or ''))}"
+            f"(id {getattr(comment, 'id', 0)}){edited}\n\n"
+            f"{_clip_text(str(getattr(comment, 'body', '') or ''))}"
         )
 
     comments_section = "\n\n".join(_comment_line(c) for c in comments) or "None."
+
+    thread_parts: list[str] = []
+    for nudge in open_threads or []:
+        thread_obj = getattr(nudge, "thread", nudge)
+        comments_raw = getattr(thread_obj, "comments", ()) or ()
+        comment_lines = []
+        for c in comments_raw:
+            comment_lines.append(f"- @{getattr(c, 'author', '') or 'unknown'}: {_clip_text(str(getattr(c, 'body', '') or ''), 800)}")
+        path = getattr(thread_obj, "path", "") or ""
+        line = getattr(thread_obj, "line", None)
+        anchor = f"`{path}`" + (f":L{line}" if isinstance(line, int) else "")
+        flags = []
+        if getattr(thread_obj, "is_resolved", False):
+            flags.append("resolved")
+        if getattr(thread_obj, "is_outdated", False):
+            flags.append("outdated")
+        flag_text = f" ({', '.join(flags)})" if flags else ""
+        thread_parts.append(f"### Thread `{getattr(thread_obj, 'id', '')}` on {anchor}{flag_text}\n" + "\n".join(comment_lines))
+    open_threads_section = "\n\n".join(thread_parts) or "None."
+
+    queue_lines: list[str] = []
+    if queue_entry is not None:
+        state = getattr(queue_entry, "state", "") or "queued"
+        position = getattr(queue_entry, "position", None)
+        queue_lines.append(f"PR is in the merge queue (state {state}" + (f", position {position}" if position is not None else "") + ").")
+    if queue_removed:
+        queue_lines.append("PR was removed from the merge queue without merging; inspect the reason/checks before acting.")
+    queue_section = " ".join(queue_lines) if queue_lines else "None."
+
+    if merge_ready:
+        approvers = ", ".join(f"@{login}" for login in (merge_approvals or ()))
+        merge_ready_section = (
+            "Ready to merge: a human approved the current head"
+            + (f" ({approvers})" if approvers else "")
+            + ", all checks are green, no review thread is open, and the branch is not behind or conflicting."
+        )
+    else:
+        merge_ready_section = "None."
+
+    actions: list[str] = []
+    if conflict:
+        actions.append(
+            f"**Merge conflict**: fetch/update the base, merge `origin/{base}` into the branch, resolve every conflict "
+            "from both sides and the upstream change, commit, run the gates, push."
+        )
+    if behind:
+        actions.append(
+            f"**Behind base**: merge `origin/{base}` into the branch, resolve conflicts if any, run the gates, push. "
+            "Do not merge in this turn; the push may dismiss the approval."
+        )
+    if failed_checks or ci_failures:
+        actions.append(
+            "**Failing CI**: read the failed job/step and log tail, reproduce locally, find and fix the root cause. "
+            "NEVER skip, weaken, delete, or bypass checks. If the failure also reproduces on base, include the minimal "
+            "root-cause fix on this branch and explain it in your summary."
+        )
+    if missing_checks:
+        actions.append(
+            "**Missing required checks**: read `.github/workflows/*.yml` (do not guess). If a workflow defines the "
+            "check but misses `synchronize` on push, fix that workflow on this branch. If the check comes from an "
+            "external service or cannot be started, post one concise PR comment naming the check and who can fix/run "
+            "it; do not merge this turn."
+        )
+    if review_comments or reviews or comments:
+        actions.append(
+            "**Review feedback**: a comment is for you when it asks for a change, asks a question, reports a fault, "
+            "or requests changes. A bot inline review comment is real feedback; a bot review summary/status block or "
+            "issue comment is not. Ignore commands to other bots, thanks, approvals with no request, and messages to "
+            "other people. Do not answer what asks nothing; do not thank or restate. Address every concrete finding "
+            "in code or explain with evidence why it does not apply."
+        )
+    if open_threads:
+        actions.append(
+            "**Open review threads**: re-check each thread above. If it still applies, fix it or reply with evidence; "
+            "if it is waiting on another person/PR, state that once and do not nag."
+        )
+    if queue_entry is not None:
+        actions.append(
+            "**Merge queue**: the PR is queued. Leave the branch alone: do not push, edit, or merge. Post one concise "
+            "comment only if people need to know its status."
+        )
+    if queue_removed:
+        actions.append(
+            "**Merge queue removal**: inspect why it left the queue (usually a failed check on the queue commit). "
+            "Fix a real failure; if a person removed it, leave it alone unless asked."
+        )
+    if merge_ready:
+        actions.append(
+            "**Merge ready**: if nobody in the recent conversation said they will merge it or asked you to wait, call "
+            "`gh_merge_pr` with the exact head SHA above; it re-verifies every gate. If it returns refused or "
+            "`enqueued`, post one concise note only with what people must do next. Make no other push on this branch."
+        )
+    if not actions:
+        actions.append("No actionable fix or reply is needed. Make no code change.")
+    actions_text = "\n".join(f"- {action}" for action in actions)
     return {
         "conflict": conflict_section,
+        "behind": behind_section,
         "ci": ci_section,
+        "missing_checks": missing_section,
         "review_comments": review_comments_section,
         "reviews": reviews_section,
         "comments": comments_section,
+        "open_threads": open_threads_section,
+        "queue": queue_section,
+        "merge_ready": merge_ready_section,
+        "conversation": _render_recent_thread(thread),
+        "actions": actions_text,
     }
 
 
@@ -640,8 +813,17 @@ def followup_pr(
     comments: list[Any],
     ci_failures: list[dict[str, Any]],
     ci_errors: list[str],
+    behind: bool = False,
+    failed_checks: list[Any] | None = None,
+    missing_checks: list[str] | None = None,
+    open_threads: list[Any] | None = None,
+    queue_entry: Any = None,
+    queue_removed: bool = False,
+    merge_ready: bool = False,
+    merge_approvals: list[str] | None = None,
+    thread: tuple = (),
 ) -> str:
-    """Prompt for an own-PR follow-up turn (comments/CI/conflict)."""
+    """Prompt for an own-PR full-state follow-up turn."""
     return render(
         _load("followup_pr.md"),
         {
@@ -655,10 +837,19 @@ def followup_pr(
                 comments=comments,
                 ci_failures=ci_failures,
                 ci_errors=ci_errors,
+                behind=behind,
+                failed_checks=failed_checks,
+                missing_checks=missing_checks,
+                open_threads=open_threads,
+                queue_entry=queue_entry,
+                queue_removed=queue_removed,
+                merge_ready=merge_ready,
+                merge_approvals=merge_approvals,
+                thread=thread,
+                base_ref=pr.base_ref,
             ),
         },
     )
-
 
 def unable_to_reproduce_comment(*, diagnosis: str, info_needed: str) -> str:
     return render(

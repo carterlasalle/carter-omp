@@ -23,11 +23,14 @@ import httpx
 
 from carter_omp.git_ops import GitCommandError, HeadDriftError, PushResult
 from carter_omp.github_client import (
+    CheckRunInfo,
     CommentInfo,
     GitHubError,
     IssueIndexEntry,
     IssueInfo,
     IssueSummary,
+    MergeQueueEntryInfo,
+    MergeResultInfo,
     PullRequestFileInfo,
     PullRequestInfo,
     PullRequestReviewInfo,
@@ -35,6 +38,8 @@ from carter_omp.github_client import (
     ReleaseInfo,
     RepoInfo,
     ReviewCommentInfo,
+    ReviewThreadCommentInfo,
+    ReviewThreadInfo,
     WorkflowJobInfo,
     WorkflowRunInfo,
 )
@@ -254,6 +259,40 @@ class GitHubProxyClient:
         data = await self._request("GET", "/gh/v1/pull_request", params={"repo": repo, "number": number})
         return _pr_from(data)
 
+    # trace:v1 id=impl.proxy-client-check-runs work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def list_check_runs(self, repo: str, ref: str) -> list[CheckRunInfo]:
+        data = await self._request("GET", "/gh/v1/check_runs", params={"repo": repo, "ref": ref})
+        items = data.get("items") if isinstance(data, dict) else None
+        return [_check_run_from(item) for item in items or []]
+
+    # trace:v1 id=impl.proxy-client-required-checks work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def get_required_checks(self, repo: str, branch: str) -> tuple[str, ...]:
+        data = await self._request("GET", "/gh/v1/required_checks", params={"repo": repo, "branch": branch})
+        items = data.get("items") if isinstance(data, dict) else None
+        return tuple(str(name) for name in items or [] if isinstance(name, str))
+
+    # trace:v1 id=impl.proxy-client-review-threads work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def get_review_threads(self, repo: str, pr_number: int) -> list[ReviewThreadInfo]:
+        data = await self._request(
+            "GET", "/gh/v1/review_threads", params={"repo": repo, "pr_number": pr_number}
+        )
+        items = data.get("items") if isinstance(data, dict) else None
+        return [_review_thread_from(item) for item in items or []]
+
+    # trace:v1 id=impl.proxy-client-merge-queue work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def get_merge_queue_entry(self, repo: str, pr_number: int) -> MergeQueueEntryInfo | None:
+        data = await self._request("GET", "/gh/v1/merge_queue", params={"repo": repo, "pr_number": pr_number})
+        if not isinstance(data, dict) or not data.get("entry"):
+            return None
+        entry = data.get("entry")
+        if not isinstance(entry, dict):
+            return None
+        position = entry.get("position")
+        return MergeQueueEntryInfo(
+            state=str(entry.get("state") or ""),
+            position=position if isinstance(position, int) else None,
+        )
+
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]:
         data = await self._request(
             "GET",
@@ -356,6 +395,20 @@ class GitHubProxyClient:
             },
         )
         return _pr_from(data)
+
+    # trace:v1 id=impl.proxy-client-merge-pull-request work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    async def merge_pull_request(self, repo: str, number: int, *, head_sha: str) -> MergeResultInfo:
+        data = await self._request(
+            "POST",
+            "/gh/v1/merge_pull_request",
+            json_body={"repo": repo, "number": number, "head_sha": head_sha},
+        )
+        payload = data if isinstance(data, dict) else {}
+        return MergeResultInfo(
+            merged=bool(payload.get("merged")),
+            message=str(payload.get("message") or ""),
+            sha=str(payload.get("sha") or ""),
+        )
 
     # trace:v1 id=impl.src-carter-omp-proxy-client.git-hub-proxy-client work=WORK-CO-Q8Z1HJJJ implements=PLAN-CO-YFKQADAY satisfies=REQ-CO-9N23MPRP
     async def self_report(
@@ -790,6 +843,7 @@ def _index_entry_from(data: Any) -> IssueIndexEntry:
     )
 
 
+# trace:exempt reason=internal-detail
 def _comment_from(data: Any) -> CommentInfo:
     if not isinstance(data, dict):
         raise GitHubError(500, "proxy returned malformed comment payload")
@@ -798,6 +852,52 @@ def _comment_from(data: Any) -> CommentInfo:
         author=str(data.get("author") or ""),
         body=str(data.get("body") or ""),
         created_at=str(data.get("created_at") or ""),
+        updated_at=str(data.get("updated_at") or ""),
+    )
+
+
+# trace:exempt reason=internal-detail
+def _check_run_from(data: Any) -> CheckRunInfo:
+    if not isinstance(data, dict):
+        raise GitHubError(500, "proxy returned malformed check_run payload")
+    conclusion = data.get("conclusion")
+    return CheckRunInfo(
+        id=int(data.get("id") or 0),
+        name=str(data.get("name") or ""),
+        status=str(data.get("status") or ""),
+        conclusion=str(conclusion) if conclusion is not None else None,
+        html_url=str(data.get("html_url") or ""),
+    )
+
+
+# trace:exempt reason=internal-detail
+def _review_thread_from(data: Any) -> ReviewThreadInfo:
+    if not isinstance(data, dict):
+        raise GitHubError(500, "proxy returned malformed review_thread payload")
+    comments: list[ReviewThreadCommentInfo] = []
+    for item in data.get("comments") or []:
+        if not isinstance(item, dict):
+            continue
+        line = item.get("line")
+        comments.append(
+            ReviewThreadCommentInfo(
+                id=int(item.get("id") or 0),
+                author=str(item.get("author") or ""),
+                body=str(item.get("body") or ""),
+                path=str(item.get("path") or ""),
+                line=line if isinstance(line, int) else None,
+                created_at=str(item.get("created_at") or ""),
+                updated_at=str(item.get("updated_at") or ""),
+            )
+        )
+    line = data.get("line")
+    return ReviewThreadInfo(
+        id=str(data.get("id") or ""),
+        is_resolved=bool(data.get("is_resolved")),
+        is_outdated=bool(data.get("is_outdated")),
+        path=str(data.get("path") or ""),
+        line=line if isinstance(line, int) else None,
+        comments=tuple(comments),
     )
 
 
@@ -811,6 +911,7 @@ def _reaction_from(data: Any) -> ReactionInfo:
     )
 
 
+# trace:exempt reason=internal-detail
 def _review_comment_from(data: Any) -> ReviewCommentInfo:
     if not isinstance(data, dict):
         raise GitHubError(500, "proxy returned malformed review_comment payload")
@@ -822,9 +923,11 @@ def _review_comment_from(data: Any) -> ReviewCommentInfo:
         path=str(data.get("path") or ""),
         line=line if isinstance(line, int) else None,
         created_at=str(data.get("created_at") or ""),
+        updated_at=str(data.get("updated_at") or ""),
     )
 
 
+# trace:exempt reason=internal-detail
 def _pr_review_from(data: Any) -> PullRequestReviewInfo:
     if not isinstance(data, dict):
         raise GitHubError(500, "proxy returned malformed pr_review payload")
@@ -834,6 +937,7 @@ def _pr_review_from(data: Any) -> PullRequestReviewInfo:
         body=str(data.get("body") or ""),
         state=str(data.get("state") or ""),
         submitted_at=str(data.get("submitted_at") or ""),
+        commit_id=str(data.get("commit_id") or ""),
     )
 
 

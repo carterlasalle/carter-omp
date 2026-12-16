@@ -462,6 +462,11 @@ class WorkerPool:
         for row in rows:
             if row.pr_number is None:
                 continue
+            # One in-flight event per PR: the event queue serializes per issue,
+            # and a second watcher fingerprint while a turn runs would just
+            # duplicate the same feedback after it finishes.
+            if await asyncio.to_thread(self.db.has_active_event_for_issue, row.key):
+                continue
             try:
                 work = await collect_pr_followup_work(
                     github=self.github,
@@ -479,6 +484,32 @@ class WorkerPool:
                 continue
             if work is None or not work.has_work:
                 continue
+            if work.merge_ready_key:
+                # Re-fetch before dispatching a merge turn: a comment, head
+                # push, base advance, or queue change may have landed while the
+                # sweep was running.
+                try:
+                    fresh = await collect_pr_followup_work(
+                        github=self.github,
+                        db=self.db,
+                        settings=self.settings,
+                        repo=row.repo,
+                        pr_number=row.pr_number,
+                        issue_key_value=row.key,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "pr watch merge re-snapshot failed",
+                        extra={"key": row.key, "pr": row.pr_number, "err": str(exc)[:200]},
+                    )
+                    continue
+                if (
+                    fresh is None
+                    or fresh.fingerprint() != work.fingerprint()
+                    or not fresh.merge_ready_key
+                ):
+                    continue
+                work = fresh
             fingerprint = work.fingerprint()
             digest = hashlib.sha1(f"{row.key}:{fingerprint}".encode()).hexdigest()[:24]
             delivery_id = f"prwatch-{digest}"

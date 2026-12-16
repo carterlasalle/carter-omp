@@ -24,6 +24,7 @@ class Capability(StrEnum):
     PUSH_BRANCH = "push_branch"
     OPEN_PR = "open_pr"
     REQUEST_REVIEW = "request_review"
+    MERGE_PR = "merge_pr"
 
     # Any authorized run may file a friction report against the harness repo
     # (the tool broke, the error was misleading, the timeout wasted an hour).
@@ -65,6 +66,11 @@ ISSUE_RUN_CAPABILITIES: frozenset[Capability] = frozenset(
     }
 )
 
+#: Own-PR follow-up may merge only through `gh_merge_pr`, whose host tool
+#: re-verifies human approval at head, checks, and review threads before calling
+#: GitHub's merge API.
+OWN_PR_FOLLOWUP_CAPABILITIES: frozenset[Capability] = ISSUE_RUN_CAPABILITIES | frozenset({Capability.MERGE_PR})
+
 #: Incoming-PR review: read-only with respect to source publishing. A
 #: temporary checkout may exist for testing, but nothing may be pushed.
 PR_REVIEW_CAPABILITIES: frozenset[Capability] = frozenset(
@@ -99,10 +105,13 @@ RELEASE_RUN_CAPABILITIES: frozenset[Capability] = frozenset(
 )
 
 
+# trace:v1 id=impl.capabilities-for work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
 def capabilities_for(task: str) -> frozenset[Capability]:
     """Return the capability profile for an authorized task kind."""
     if task == "review_pr":
         return PR_REVIEW_CAPABILITIES
+    if task == "handle_pr_followup":
+        return OWN_PR_FOLLOWUP_CAPABILITIES
     if task == "handle_release_ci":
         return RELEASE_RUN_CAPABILITIES
     return ISSUE_RUN_CAPABILITIES
@@ -144,6 +153,7 @@ __all__ = [
     "POLICY_VERSION",
     "Capability",
     "ISSUE_RUN_CAPABILITIES",
+    "OWN_PR_FOLLOWUP_CAPABILITIES",
     "PR_REVIEW_CAPABILITIES",
     "RELEASE_RUN_CAPABILITIES",
     "OMP_BUILTIN_TOOLS",

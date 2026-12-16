@@ -89,6 +89,7 @@ class TaskInputs:
     trigger: object | None = None
 
 
+# trace:v1 id=impl.worker-thread-message work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
 @dataclass(slots=True, frozen=True)
 class ThreadMessage:
     """One entry in the conversation a directive carries to the agent."""
@@ -100,6 +101,7 @@ class ThreadMessage:
     path: str | None = None  # review_comment only
     line: int | None = None  # review_comment only
     state: str | None = None  # review only (APPROVED / CHANGES_REQUESTED / COMMENTED)
+    updated_at: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -532,8 +534,10 @@ def _terminal_action_reached(*, task_kind: str, tools_called: set[str]) -> bool:
         return bool(tools_called & _TERMINAL_REVIEW_TOOLS)
     if task_kind == "handle_release_ci":
         return bool(tools_called & _TERMINAL_RELEASE_TOOLS)
-    if task_kind in ("handle_comment", "handle_pr_followup"):
+    if task_kind == "handle_comment":
         return bool(tools_called & _TERMINAL_COMMENT_TOOLS)
+    if task_kind == "handle_pr_followup":
+        return bool(tools_called & (_TERMINAL_COMMENT_TOOLS | {"gh_merge_pr"}))
     if task_kind == "triage_issue":
         return bool(tools_called & _TERMINAL_TRIAGE_TOOLS)
     return False
@@ -554,8 +558,10 @@ def _needs_completion_reminder(
         return not (tools_called & _TERMINAL_REVIEW_TOOLS)
     if task_kind == "handle_release_ci":
         return not (tools_called & _TERMINAL_RELEASE_TOOLS)
-    if task_kind in ("handle_comment", "handle_pr_followup"):
+    if task_kind == "handle_comment":
         return not (tools_called & _TERMINAL_COMMENT_TOOLS)
+    if task_kind == "handle_pr_followup":
+        return not (tools_called & (_TERMINAL_COMMENT_TOOLS | {"gh_merge_pr"}))
     if task_kind != "triage_issue":
         return False
     row = inputs.db.get_issue(bindings.issue_key)
@@ -976,7 +982,7 @@ def _build_prompt(
     if task_kind == "review_pr":
         assert inputs.issue is not None
         assert pr is not None
-        return persona.kickoff_pr_review(repo=inputs.repo, pr=pr, workspace=inputs.workspace)
+        return persona.kickoff_pr_review(repo=inputs.repo, pr=pr, workspace=inputs.workspace, thread=thread)
     if task_kind == "handle_comment":
         assert inputs.issue is not None
         assert comment is not None
@@ -1022,6 +1028,15 @@ def _build_prompt(
             comments=list(pr_followup.comments),
             ci_failures=list(pr_followup.ci_failures),
             ci_errors=list(pr_followup.ci_errors),
+            behind=bool(pr_followup.behind_key),
+            failed_checks=list(pr_followup.failed_checks),
+            missing_checks=list(pr_followup.missing_checks),
+            open_threads=list(pr_followup.open_threads),
+            queue_entry=pr_followup.queue_entry,
+            queue_removed=bool(pr_followup.queue_removed_key),
+            merge_ready=bool(pr_followup.merge_ready_key),
+            merge_approvals=list(pr_followup.merge_approvals),
+            thread=thread,
         )
     if task_kind == "handle_review":
         assert review_payload is not None
@@ -1044,6 +1059,7 @@ def _build_prompt(
             comment_body=body,
             comment_path=path,
             comment_line_range=line_range,
+            thread=thread,
         )
     raise ValueError(f"unknown task kind: {task_kind!r}")
 

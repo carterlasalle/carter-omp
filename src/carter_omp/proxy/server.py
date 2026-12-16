@@ -945,6 +945,54 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(r) for r in items]})
 
+    # trace:v1 id=impl.proxy-check-runs work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    @app.get("/gh/v1/check_runs")
+    async def list_check_runs(request: Request, repo: str, ref: str) -> JSONResponse:
+        await _authenticate(request)
+        _enforce_repo_scope(request.app.state.settings, repo)
+        github = _scoped_client(request, repo)
+        try:
+            items = await github.list_check_runs(repo, ref)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"items": [_serialize(c) for c in items]})
+
+    # trace:v1 id=impl.proxy-required-checks work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    @app.get("/gh/v1/required_checks")
+    async def get_required_checks(request: Request, repo: str, branch: str) -> JSONResponse:
+        await _authenticate(request)
+        _enforce_repo_scope(request.app.state.settings, repo)
+        github = _scoped_client(request, repo)
+        try:
+            names = await github.get_required_checks(repo, branch)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"items": list(names)})
+
+    # trace:v1 id=impl.proxy-review-threads work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    @app.get("/gh/v1/review_threads")
+    async def get_review_threads(request: Request, repo: str, pr_number: int) -> JSONResponse:
+        await _authenticate(request)
+        _enforce_repo_scope(request.app.state.settings, repo)
+        github = _scoped_client(request, repo)
+        try:
+            items = await github.get_review_threads(repo, pr_number)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"items": [_serialize(t) for t in items]})
+
+    # trace:v1 id=impl.proxy-merge-queue work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    @app.get("/gh/v1/merge_queue")
+    async def get_merge_queue(request: Request, repo: str, pr_number: int) -> JSONResponse:
+        await _authenticate(request)
+        _enforce_repo_scope(request.app.state.settings, repo)
+        github = _scoped_client(request, repo)
+        try:
+            entry = await github.get_merge_queue_entry(repo, pr_number)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"entry": _serialize(entry) if entry is not None else None})
+
     # ---- writes ----
     async def _json_body(request: Request) -> dict[str, Any]:
         await _authenticate(request)
@@ -1005,6 +1053,26 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(pr))
+
+    # trace:v1 id=impl.proxy-merge-pull-request work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+    @app.post("/gh/v1/merge_pull_request")
+    async def merge_pull_request(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        cfg: Settings = request.app.state.settings
+        token = _require_run_token(request, cfg)
+        repo = _require_str(data.get("repo"), "repo")
+        number = _require_int(data.get("number"), "number")
+        head_sha = _require_str(data.get("head_sha"), "head_sha")
+        _enforce_repo_scope(cfg, repo)
+        _require_run_cap(token, "merge_pr")
+        _require_run_repo(token, repo)
+        _require_run_thread(token, number)
+        github = _scoped_client(request, repo)
+        try:
+            result = await github.merge_pull_request(repo, number, head_sha=head_sha)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse(_serialize(result))
 
     # trace:v1 id=impl.src-carter-omp-proxy-server.create-proxy-app work=WORK-CO-Q8Z1HJJJ implements=PLAN-CO-YFKQADAY satisfies=REQ-CO-9N23MPRP
     @app.post("/gh/v1/self-report")

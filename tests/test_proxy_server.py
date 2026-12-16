@@ -275,7 +275,13 @@ async def test_hmac_accept_post_comment_round_trip(proxy_settings: Settings) -> 
             },
         )
     assert resp.status_code == 200
-    assert resp.json() == {"id": 42, "author": "carter_omp-bot", "body": "hello", "created_at": "2026-01-01T00:00:00Z"}
+    assert resp.json() == {
+        "id": 42,
+        "author": "carter_omp-bot",
+        "body": "hello",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "",
+    }
     assert captured["req"].url.path == "/repos/octo/widget/issues/1/comments"
 
 
@@ -429,7 +435,9 @@ async def test_list_comments(proxy_settings: Settings) -> None:
         )
     assert resp.status_code == 200
     assert resp.json() == {
-        "items": [{"id": 1, "author": "u", "body": "hi", "created_at": "2026-01-01T00:00:00Z"}],
+        "items": [
+            {"id": 1, "author": "u", "body": "hi", "created_at": "2026-01-01T00:00:00Z", "updated_at": ""}
+        ],
     }
 
 
@@ -476,8 +484,9 @@ async def test_list_pr_reviews(proxy_settings: Settings) -> None:
                     "state": "APPROVED",
                     "submitted_at": "2026-01-01T00:00:00Z",
                 },
-                # Empty body — must be filtered out by GitHubClient.
-                {"id": 12, "user": {"login": "rev"}, "body": "  ", "state": "COMMENTED"},
+                # Empty reviews are kept: a text-less CHANGES_REQUESTED is a
+                # real block and empty approvals matter for merge readiness.
+                {"id": 12, "user": {"login": "rev"}, "body": "  ", "state": "CHANGED"},
             ],
         )
 
@@ -490,8 +499,166 @@ async def test_list_pr_reviews(proxy_settings: Settings) -> None:
         )
     assert resp.status_code == 200
     items = resp.json()["items"]
-    assert len(items) == 1
+    assert len(items) == 2
     assert items[0]["state"] == "APPROVED"
+    assert items[0]["commit_id"] == ""
+
+
+async def test_check_runs_and_required_checks_endpoints(proxy_settings: Settings) -> None:
+    def gh(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/repos/octo/widget/commits/abc123/check-runs":
+            assert req.url.params.get("filter") == "latest"
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {"id": 5, "name": "test", "status": "completed", "conclusion": "failure", "html_url": "u"}
+                    ]
+                },
+            )
+        if req.url.path == "/repos/octo/widget/rules/branches/main":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "type": "required_status_checks",
+                        "parameters": {"required_status_checks": [{"context": "test"}, {"context": "lint"}]},
+                    }
+                ],
+            )
+        return httpx.Response(404, json={"message": "unexpected " + req.url.path})
+
+    app = _build_app(proxy_settings, gh)
+    async with await _async_client(app) as client:
+        resp = await client.get(
+            "/gh/v1/check_runs",
+            params={"repo": "octo/widget", "ref": "abc123"},
+            headers=_signed("GET", "/gh/v1/check_runs", params={"repo": "octo/widget", "ref": "abc123"}),
+        )
+        assert resp.status_code == 200
+        run = resp.json()["items"][0]
+        assert run["name"] == "test" and run["conclusion"] == "failure"
+        resp = await client.get(
+            "/gh/v1/required_checks",
+            params={"repo": "octo/widget", "branch": "main"},
+            headers=_signed("GET", "/gh/v1/required_checks", params={"repo": "octo/widget", "branch": "main"}),
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"items": ["lint", "test"]}
+
+
+async def test_review_threads_and_merge_queue_endpoints(proxy_settings: Settings) -> None:
+    def gh(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/graphql"
+        body = json.loads(req.content)
+        if "reviewThreads" in body["query"]:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviewThreads": {
+                                    "nodes": [
+                                        {
+                                            "id": "PRRT_1",
+                                            "isResolved": False,
+                                            "isOutdated": True,
+                                            "path": "a.py",
+                                            "line": 7,
+                                            "comments": {
+                                                "nodes": [
+                                                    {
+                                                        "databaseId": 9,
+                                                        "author": {"login": "rev"},
+                                                        "body": "fix",
+                                                        "path": "a.py",
+                                                        "line": 7,
+                                                        "createdAt": "2026-01-01T00:00:00Z",
+                                                        "updatedAt": "2026-01-01T01:00:00Z",
+                                                    }
+                                                ]
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        if "mergeQueueEntry" in body["query"]:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "isInMergeQueue": True,
+                                "mergeQueueEntry": {"state": "QUEUED", "position": 2},
+                            }
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404, json={"message": "unexpected query"})
+
+    app = _build_app(proxy_settings, gh)
+    async with await _async_client(app) as client:
+        resp = await client.get(
+            "/gh/v1/review_threads",
+            params={"repo": "octo/widget", "pr_number": 4},
+            headers=_signed("GET", "/gh/v1/review_threads", params={"repo": "octo/widget", "pr_number": 4}),
+        )
+        assert resp.status_code == 200
+        thread = resp.json()["items"][0]
+        assert thread["id"] == "PRRT_1" and thread["is_outdated"] is True
+        assert thread["comments"][0]["updated_at"] == "2026-01-01T01:00:00Z"
+        resp = await client.get(
+            "/gh/v1/merge_queue",
+            params={"repo": "octo/widget", "pr_number": 4},
+            headers=_signed("GET", "/gh/v1/merge_queue", params={"repo": "octo/widget", "pr_number": 4}),
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"entry": {"state": "QUEUED", "position": 2}}
+
+
+async def test_merge_pull_request_requires_capability_and_passes_head_sha(proxy_settings: Settings) -> None:
+    captured: dict[str, httpx.Request] = {}
+
+    def gh(req: httpx.Request) -> httpx.Response:
+        captured["req"] = req
+        return httpx.Response(200, json={"merged": True, "message": "Pull Request successfully merged", "sha": "abc"})
+
+    app = _build_app(proxy_settings, gh)
+    body = b'{"repo":"octo/widget","number":4,"head_sha":"abc"}'
+    async with await _async_client(app) as client:
+        denied = await client.post(
+            "/gh/v1/merge_pull_request",
+            content=body,
+            headers={
+                **_signed("POST", "/gh/v1/merge_pull_request", body, run_token=_run_token(pull_request=4)),
+                "Content-Type": "application/json",
+            },
+        )
+        assert denied.status_code == 403
+        allowed = await client.post(
+            "/gh/v1/merge_pull_request",
+            content=body,
+            headers={
+                **_signed(
+                    "POST",
+                    "/gh/v1/merge_pull_request",
+                    body,
+                    run_token=_run_token(pull_request=4, capabilities={"merge_pr"}),
+                ),
+                "Content-Type": "application/json",
+            },
+        )
+    assert allowed.status_code == 200
+    assert allowed.json()["merged"] is True
+    assert captured["req"].url.path == "/repos/octo/widget/pulls/4/merge"
+    assert json.loads(captured["req"].content) == {"sha": "abc", "merge_method": "merge"}
 
 
 async def test_authenticated_login(proxy_settings: Settings) -> None:
