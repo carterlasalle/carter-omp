@@ -657,6 +657,53 @@ def test_graphql_review_threads_merge_queue_and_merge() -> None:
     assert merge_call[2] == {"sha": "abc", "merge_method": "squash"}
 
 
+def test_reply_review_comment_and_resolve_thread() -> None:
+    calls: list[tuple[str, str, dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content or b"{}")
+        calls.append((request.method, request.url.path, body))
+        if request.url.path == "/repos/octo/widget/pulls/4/comments/9/replies":
+            return httpx.Response(
+                201,
+                json={
+                    "id": 10,
+                    "user": {"login": "carter_omp-bot"},
+                    "body": "fixed in abc123",
+                    "path": "src/app.py",
+                    "line": 12,
+                    "created_at": "t1",
+                    "updated_at": "t1",
+                },
+            )
+        if request.url.path == "/graphql":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "resolveReviewThread": {
+                            "thread": {"id": "PRRT_1", "isResolved": True},
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404, json={"message": "not found"})
+
+    client = GitHubClient("tok", transport=httpx.MockTransport(handler))
+    reply = _run_async(client.reply_review_comment("octo/widget", 4, 9, "fixed in abc123"))
+    assert reply.id == 10
+    assert reply.author == "carter_omp-bot"
+    assert reply.body == "fixed in abc123"
+    assert reply.path == "src/app.py" and reply.line == 12
+    assert calls[0] == ("POST", "/repos/octo/widget/pulls/4/comments/9/replies", {"body": "fixed in abc123"})
+
+    resolved = _run_async(client.resolve_review_thread("octo/widget", 4, "PRRT_1"))
+    assert resolved is True
+    assert calls[1][0] == "POST" and calls[1][1] == "/graphql"
+    assert "resolveReviewThread" in str(calls[1][2]["query"])
+    assert calls[1][2]["variables"] == {"threadId": "PRRT_1"}
+
+
 def test_repo_merge_flags_and_merge_queue_enabled() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/octo/widget":

@@ -110,6 +110,14 @@ class GitHubBackend(Protocol):
     # ---- writes ----
     async def post_comment(self, repo: str, number: int, body: str) -> CommentInfo: ...
 
+    # trace:exempt reason=internal-detail
+    async def reply_review_comment(
+        self, repo: str, pr_number: int, comment_id: int, body: str
+    ) -> ReviewCommentInfo: ...
+
+    # trace:exempt reason=internal-detail
+    async def resolve_review_thread(self, repo: str, pr_number: int, thread_id: str) -> bool: ...
+
     async def open_pull_request(
         self,
         *,

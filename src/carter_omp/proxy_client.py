@@ -273,9 +273,7 @@ class GitHubProxyClient:
 
     # trace:v1 id=impl.proxy-client-review-threads work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
     async def get_review_threads(self, repo: str, pr_number: int) -> list[ReviewThreadInfo]:
-        data = await self._request(
-            "GET", "/gh/v1/review_threads", params={"repo": repo, "pr_number": pr_number}
-        )
+        data = await self._request("GET", "/gh/v1/review_threads", params={"repo": repo, "pr_number": pr_number})
         items = data.get("items") if isinstance(data, dict) else None
         return [_review_thread_from(item) for item in items or []]
 
@@ -295,9 +293,7 @@ class GitHubProxyClient:
 
     # trace:v1 id=impl.proxy-client-merge-queue-enabled work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
     async def is_merge_queue_enabled(self, repo: str, pr_number: int) -> bool:
-        data = await self._request(
-            "GET", "/gh/v1/merge_queue_enabled", params={"repo": repo, "pr_number": pr_number}
-        )
+        data = await self._request("GET", "/gh/v1/merge_queue_enabled", params={"repo": repo, "pr_number": pr_number})
         return bool(data.get("enabled")) if isinstance(data, dict) else False
 
     async def list_pr_files(self, repo: str, pr_number: int) -> list[PullRequestFileInfo]:
@@ -376,6 +372,29 @@ class GitHubProxyClient:
             json_body={"repo": repo, "number": number, "body": body},
         )
         return _comment_from(data)
+
+    # trace:v1 id=impl.proxy-client-reply-review-comment work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def reply_review_comment(self, repo: str, pr_number: int, comment_id: int, body: str) -> ReviewCommentInfo:
+        data = await self._request(
+            "POST",
+            "/gh/v1/reply_review_comment",
+            json_body={
+                "repo": repo,
+                "pr_number": pr_number,
+                "comment_id": comment_id,
+                "body": body,
+            },
+        )
+        return _review_comment_from(data)
+
+    # trace:v1 id=impl.proxy-client-resolve-review-thread work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    async def resolve_review_thread(self, repo: str, pr_number: int, thread_id: str) -> bool:
+        data = await self._request(
+            "POST",
+            "/gh/v1/resolve_review_thread",
+            json_body={"repo": repo, "pr_number": pr_number, "thread_id": thread_id},
+        )
+        return bool(data.get("resolved")) if isinstance(data, dict) else False
 
     async def open_pull_request(
         self,

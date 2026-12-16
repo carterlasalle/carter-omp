@@ -13,6 +13,8 @@ versions are `Unreleased` until the first tagged release.
 
 ### Added
 
+- **Inline review replies and thread resolution.** `gh_reply_review_comment` replies inside an inline PR review comment's thread using comment id and then resolves that thread through GitHub GraphQL; `gh_resolve_review_thread` resolves an open thread by id. Both are available on inbound PR threads with `comment` capability, are enforced through the proxy with PR membership and run-token checks, and are required in PR follow-up and inline-review prompts instead of substituting a top-level PR comment.
+
 - **PR follow-up dispatch recovery, merge-method selection, and GitHub outbound guards.**
   - `pr_followup_dispatches` is now consulted by the collector: a watcher ignores claimed items, a retrying delivery includes only its own claims, and a crash-recovery path detects a terminal action recorded after claim to finalize without rerunning; mid-turn crashes resume with an explicit resume note instead of redelivering the full event. Exhausted crash-retry events release their claims.
   - `gh_merge_pr` now picks the merge method from repo allowed methods (`CARTER_OMP_PR_MERGE_METHOD`, default auto) or an explicit `merge_method`, refuses disallowed methods, and omits the method on merge-queue branches so the queue can choose.

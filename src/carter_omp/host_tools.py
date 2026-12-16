@@ -1558,6 +1558,48 @@ def _post_comment_idempotent(
     return comment.id, False
 
 
+# trace:exempt reason=internal-detail
+def _reply_review_comment_idempotent(
+    bindings: ToolBindings, pr_number: int, comment_id: int, body: str
+) -> tuple[int, bool]:
+    """Post an inline review reply at most once per (comment, body)."""
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    logical_id = f"reply:{comment_id}:{digest}"
+    scope = bindings.issue_key
+    prior = bindings.db.side_effect(scope, logical_id)
+    if prior is not None and prior["state"] == "done":
+        return int(prior["remote_id"] or 0), True
+    if prior is not None:
+        try:
+            existing = _run_coro(
+                bindings.loop,
+                bindings.github.list_review_comments(bindings.repo.full_name, pr_number),
+            )
+        except GitHubError:
+            existing = []
+        wanted = body.strip()
+        for comment in existing:
+            if comment.body.strip() == wanted:
+                bindings.db.finish_side_effect(scope, logical_id, str(comment.id))
+                return comment.id, True
+    bindings.db.begin_side_effect(
+        scope,
+        logical_id,
+        "review_reply",
+        f"{bindings.repo.full_name}#{pr_number}:{comment_id}",
+    )
+    try:
+        reply = _run_coro(
+            bindings.loop,
+            bindings.github.reply_review_comment(bindings.repo.full_name, pr_number, comment_id, body),
+        )
+    except GitHubError as exc:
+        bindings.db.fail_side_effect(scope, logical_id, f"{exc.status} {exc.message}")
+        raise
+    bindings.db.finish_side_effect(scope, logical_id, str(reply.id))
+    return reply.id, False
+
+
 # ---------- gh_post_comment ----------
 # trace:v1 id=impl.host-tools-post-comment work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
@@ -1627,6 +1669,172 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
                 },
             },
             "required": ["body"],
+            "additionalProperties": False,
+        },
+        execute=_tool_execute(execute),
+    )
+
+
+# trace:v1 id=impl.host-tools-reply-review-comment work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _build_reply_review_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
+    # trace:v1 id=impl.host-tools-reply-review-comment-execute work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    def execute(args: dict[str, Any]) -> str:
+        bindings.require(Capability.COMMENT, "gh_reply_review_comment", args)
+        if not bindings.inbound_is_pr or bindings.inbound_thread_number is None:
+            msg = "gh_reply_review_comment requires an inbound pull request thread."
+            _audit(bindings, "gh_reply_review_comment", args, error=msg)
+            _raise_command(msg)
+        raw_comment_id = args.get("comment_id")
+        if not isinstance(raw_comment_id, int) or isinstance(raw_comment_id, bool) or raw_comment_id <= 0:
+            msg = "gh_reply_review_comment requires a positive integer 'comment_id'."
+            _audit(bindings, "gh_reply_review_comment", args, error=msg)
+            _raise_command(msg)
+        body = args.get("body")
+        if not isinstance(body, str) or not body.strip():
+            msg = "gh_reply_review_comment requires a non-empty 'body'."
+            _audit(bindings, "gh_reply_review_comment", args, error=msg)
+            _raise_command(msg)
+        body, redacted = _guard_github_text(
+            bindings, "gh_reply_review_comment", args, "body", body, limit=MAX_GITHUB_BODY_CHARS
+        )
+        body_to_post = f"{body.rstrip()}{_footer_suffix(bindings)}"
+        if len(body_to_post) > MAX_GITHUB_BODY_CHARS:
+            msg = (
+                f"gh_reply_review_comment body with footer is {len(body_to_post)} characters, over GitHub's "
+                f"{MAX_GITHUB_BODY_CHARS} character limit; shorten the reply."
+            )
+            _audit(bindings, "gh_reply_review_comment", args, error=msg)
+            _raise_command(msg)
+        pr_number = int(bindings.inbound_thread_number)
+        try:
+            threads = _run_coro(
+                bindings.loop,
+                bindings.github.get_review_threads(bindings.repo.full_name, pr_number),
+            )
+        except GitHubError as exc:
+            _audit(bindings, "gh_reply_review_comment", args, error=str(exc))
+            _raise_command(f"could not find review thread: {exc.status} {exc.message}")
+        thread = next(
+            (item for item in threads if any(comment.id == raw_comment_id for comment in item.comments)),
+            None,
+        )
+        if thread is None:
+            msg = f"gh_reply_review_comment: comment {raw_comment_id} is not in a review thread on PR #{pr_number}."
+            _audit(bindings, "gh_reply_review_comment", args, error=msg)
+            _raise_command(msg)
+        root_comment_id = next((comment.id for comment in thread.comments if comment.id), raw_comment_id)
+        try:
+            reply_id, deduped = _reply_review_comment_idempotent(bindings, pr_number, root_comment_id, body_to_post)
+        except GitHubError as exc:
+            _audit(bindings, "gh_reply_review_comment", args, error=str(exc))
+            _raise_command(f"GitHub rejected inline reply: {exc.status} {exc.message}")
+        resolved = False
+        resolve_error: str | None = None
+        try:
+            resolved = bool(
+                _run_coro(
+                    bindings.loop,
+                    bindings.github.resolve_review_thread(bindings.repo.full_name, pr_number, thread.id),
+                )
+            )
+        except GitHubError as exc:
+            resolve_error = f"{exc.status} {exc.message}"
+        audit_result: dict[str, Any] = {
+            "comment_id": reply_id,
+            "thread_id": thread.id,
+            "resolved": resolved,
+            "deduped": deduped,
+            "root_comment_id": root_comment_id,
+        }
+        if redacted:
+            audit_result["redacted"] = True
+        if resolve_error:
+            audit_result["resolve_error"] = resolve_error
+        _audit(bindings, "gh_reply_review_comment", args, result=audit_result)
+        prefix = f"inline reply already posted: id={reply_id}" if deduped else f"inline reply posted: id={reply_id}"
+        if resolved:
+            return f"{prefix}; thread {thread.id} resolved"
+        reason = resolve_error or "GitHub did not confirm resolution"
+        return (
+            f"{prefix}; thread {thread.id} not resolved: {reason}. "
+            f"Call gh_resolve_review_thread with thread_id={thread.id}."
+        )
+
+    return host_tool(
+        name="gh_reply_review_comment",
+        description=persona.host_tool_description("gh_reply_review_comment"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "comment_id": {
+                    "type": "integer",
+                    "description": persona.host_tool_parameter_description("gh_reply_review_comment", "comment_id"),
+                },
+                "body": {
+                    "type": "string",
+                    "description": persona.host_tool_parameter_description("gh_reply_review_comment", "body"),
+                },
+            },
+            "required": ["comment_id", "body"],
+            "additionalProperties": False,
+        },
+        execute=_tool_execute(execute),
+    )
+
+
+# trace:v1 id=impl.host-tools-resolve-review-thread work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _build_resolve_review_thread(bindings: ToolBindings) -> HostTool[Any, Any]:
+    # trace:v1 id=impl.host-tools-resolve-review-thread-execute work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    def execute(args: dict[str, Any]) -> str:
+        bindings.require(Capability.COMMENT, "gh_resolve_review_thread", args)
+        if not bindings.inbound_is_pr or bindings.inbound_thread_number is None:
+            msg = "gh_resolve_review_thread requires an inbound pull request thread."
+            _audit(bindings, "gh_resolve_review_thread", args, error=msg)
+            _raise_command(msg)
+        thread_id = args.get("thread_id")
+        if not isinstance(thread_id, str) or not thread_id.strip():
+            msg = "gh_resolve_review_thread requires a non-empty 'thread_id'."
+            _audit(bindings, "gh_resolve_review_thread", args, error=msg)
+            _raise_command(msg)
+        thread_id = thread_id.strip()
+        pr_number = int(bindings.inbound_thread_number)
+        try:
+            threads = _run_coro(
+                bindings.loop,
+                bindings.github.get_review_threads(bindings.repo.full_name, pr_number),
+            )
+            if not any(thread.id == thread_id for thread in threads):
+                msg = f"gh_resolve_review_thread: thread {thread_id} is not on PR #{pr_number}."
+                _audit(bindings, "gh_resolve_review_thread", args, error=msg)
+                _raise_command(msg)
+            resolved = bool(
+                _run_coro(
+                    bindings.loop,
+                    bindings.github.resolve_review_thread(bindings.repo.full_name, pr_number, thread_id),
+                )
+            )
+        except GitHubError as exc:
+            _audit(bindings, "gh_resolve_review_thread", args, error=str(exc))
+            _raise_command(f"GitHub rejected thread resolution: {exc.status} {exc.message}")
+        if not resolved:
+            msg = f"GitHub did not confirm review thread {thread_id} resolved."
+            _audit(bindings, "gh_resolve_review_thread", args, error=msg)
+            _raise_command(msg)
+        _audit(bindings, "gh_resolve_review_thread", args, result={"thread_id": thread_id, "resolved": True})
+        return f"review thread {thread_id} resolved"
+
+    return host_tool(
+        name="gh_resolve_review_thread",
+        description=persona.host_tool_description("gh_resolve_review_thread"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "thread_id": {
+                    "type": "string",
+                    "description": persona.host_tool_parameter_description("gh_resolve_review_thread", "thread_id"),
+                },
+            },
+            "required": ["thread_id"],
             "additionalProperties": False,
         },
         execute=_tool_execute(execute),
@@ -2580,9 +2788,7 @@ def _build_merge_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
             if not is_bot_account(pr.author, settings.bot_login):
                 _raise_command("gh_merge_pr only merges PRs opened by this bot.")
             if pr.head_sha != head_sha:
-                _raise_command(
-                    f"gh_merge_pr refused: head moved (expected {head_sha[:12]}, PR is {pr.head_sha[:12]})."
-                )
+                _raise_command(f"gh_merge_pr refused: head moved (expected {head_sha[:12]}, PR is {pr.head_sha[:12]}).")
             repo_info = _run_coro(bindings.loop, bindings.github.get_repo(repo))
             queue_enabled = _run_coro(bindings.loop, bindings.github.is_merge_queue_enabled(repo, target_number))
             merge_method: str | None = None
@@ -3628,7 +3834,10 @@ def _build_pr_review_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
             body=body.strip(),
         )
         count = len(bindings.db.list_staged_review_comments(bindings.issue_key))
-        _audit(bindings, "pr_review_comment", args, result={"id": staged.id, "staged": count})
+        audit_result: dict[str, Any] = {"id": staged.id, "staged": count}
+        if redacted:
+            audit_result["redacted"] = True
+        _audit(bindings, "pr_review_comment", args, result=audit_result)
         if unverified:
             return f"staged review comment #{staged.id}; staged_count={count} (unverified: no diff patch for '{clean_path}')"
         return f"staged review comment #{staged.id}; staged_count={count}"
@@ -3827,7 +4036,11 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
         for comment in staged:
             payload = _review_comment_to_payload(comment)
             clean_body, _ = _guard_github_text(
-                bindings, "submit_pr_review", args, "inline comment", str(payload.get("body") or ""),
+                bindings,
+                "submit_pr_review",
+                args,
+                "inline comment",
+                str(payload.get("body") or ""),
                 limit=MAX_GITHUB_BODY_CHARS,
             )
             payload["body"] = clean_body
@@ -3877,7 +4090,11 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
                     body += "\n\n## Not anchored to diff"
                     for c in dropped:
                         clean_drop, _ = _guard_github_text(
-                            bindings, "submit_pr_review", args, "inline comment", str(c.body),
+                            bindings,
+                            "submit_pr_review",
+                            args,
+                            "inline comment",
+                            str(c.body),
                             limit=MAX_GITHUB_BODY_CHARS,
                         )
                         body += f"\n- **`{c.path}:{c.line}`** — {clean_drop}"
@@ -3885,7 +4102,11 @@ def _build_submit_pr_review(bindings: ToolBindings) -> HostTool[Any, Any]:
                     for c in filtered:
                         payload = _review_comment_to_payload(c)
                         clean_body, _ = _guard_github_text(
-                            bindings, "submit_pr_review", args, "inline comment", str(payload.get("body") or ""),
+                            bindings,
+                            "submit_pr_review",
+                            args,
+                            "inline comment",
+                            str(payload.get("body") or ""),
                             limit=MAX_GITHUB_BODY_CHARS,
                         )
                         payload["body"] = clean_body
@@ -4721,6 +4942,9 @@ def build(bindings: ToolBindings) -> tuple[HostTool[Any, Any], ...]:
     if Capability.COMMENT in caps:
         tools.append(_build_post_comment(bindings))
         tools.append(_build_close_duplicate(bindings))
+        if bindings.inbound_is_pr:
+            tools.append(_build_reply_review_comment(bindings))
+            tools.append(_build_resolve_review_thread(bindings))
     if Capability.LABEL in caps:
         tools += [
             _build_classify_issue(bindings),

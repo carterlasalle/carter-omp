@@ -495,6 +495,107 @@ def test_gh_post_comment_propagates_github_error(db: Database, tmp_path: Path) -
         _stop_loop(loop, t)
 
 
+def _review_thread_transport() -> tuple[httpx.MockTransport, list[httpx.Request]]:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.path == "/graphql":
+            body = json.loads(request.content or b"{}")
+            query = str(body.get("query") or "")
+            if "reviewThreads" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "reviewThreads": {
+                                        "nodes": [
+                                            {
+                                                "id": "PRRT_1",
+                                                "isResolved": False,
+                                                "isOutdated": False,
+                                                "path": "src/app.py",
+                                                "line": 12,
+                                                "comments": {
+                                                    "nodes": [
+                                                        {
+                                                            "databaseId": 9,
+                                                            "author": {"login": "rev"},
+                                                            "body": "fix this",
+                                                            "path": "src/app.py",
+                                                            "line": 12,
+                                                            "createdAt": "t1",
+                                                            "updatedAt": "t1",
+                                                        }
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+            if "resolveReviewThread" in query:
+                assert body.get("variables") == {"threadId": "PRRT_1"}
+                return httpx.Response(
+                    200,
+                    json={"data": {"resolveReviewThread": {"thread": {"id": "PRRT_1", "isResolved": True}}}},
+                )
+            return httpx.Response(404, json={"message": "unexpected query"})
+        if request.url.path == "/repos/octo/widget/pulls/99/comments/9/replies":
+            assert json.loads(request.content) == {"body": "fixed"}
+            return httpx.Response(
+                201,
+                json={
+                    "id": 10,
+                    "user": {"login": "carter_omp-bot"},
+                    "body": "fixed",
+                    "path": "src/app.py",
+                    "line": 12,
+                    "created_at": "t2",
+                },
+            )
+        return httpx.Response(404, json={"message": "unexpected " + request.url.path})
+
+    return httpx.MockTransport(handler), calls
+
+
+def test_gh_reply_review_comment_posts_inline_and_resolves_thread(db: Database, tmp_path: Path) -> None:
+    transport, calls = _review_thread_transport()
+    bindings, loop, t = _bindings(db, tmp_path, transport)
+    pr_bindings = replace(bindings, inbound_thread_number=99, inbound_is_pr=True)
+    try:
+        tools = {tool.name: tool for tool in build(pr_bindings)}
+        result = tools["gh_reply_review_comment"].execute({"comment_id": 9, "body": "fixed"}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert _text(result) == "inline reply posted: id=10; thread PRRT_1 resolved"
+    assert [request.url.path for request in calls] == [
+        "/graphql",
+        "/repos/octo/widget/pulls/99/comments/9/replies",
+        "/graphql",
+    ]
+
+
+def test_gh_resolve_review_thread_resolves_open_thread(db: Database, tmp_path: Path) -> None:
+    transport, calls = _review_thread_transport()
+    bindings, loop, t = _bindings(db, tmp_path, transport)
+    pr_bindings = replace(bindings, inbound_thread_number=99, inbound_is_pr=True)
+    try:
+        tools = {tool.name: tool for tool in build(pr_bindings)}
+        result = tools["gh_resolve_review_thread"].execute({"thread_id": "PRRT_1"}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert _text(result) == "review thread PRRT_1 resolved"
+    assert [request.url.path for request in calls] == ["/graphql", "/graphql"]
+
+
 def test_gh_open_pr_requires_template_sections(db: Database, tmp_path: Path) -> None:
     transport = httpx.MockTransport(lambda *_: httpx.Response(500))
     bindings, loop, t = _bindings(db, tmp_path, transport)
@@ -6044,7 +6145,9 @@ def test_filter_drops_comments_on_files_without_a_patch() -> None:
 # -------- gh_merge_pr ------------------------------------------------------
 
 
-def _merge_pr_json(*, head_sha: str = "abc123", state: str = "open", draft: bool = False, mergeable_state: str = "clean") -> dict[str, Any]:
+def _merge_pr_json(
+    *, head_sha: str = "abc123", state: str = "open", draft: bool = False, mergeable_state: str = "clean"
+) -> dict[str, Any]:
     return {
         "number": 4,
         "html_url": "https://github.com/octo/widget/pull/4",
@@ -6099,9 +6202,7 @@ def _merge_pr_bindings(
     )
 
 
-def test_gh_merge_pr_merges_after_verifying_every_gate(
-    db: Database, tmp_path: Path, settings: Settings
-) -> None:
+def test_gh_merge_pr_merges_after_verifying_every_gate(db: Database, tmp_path: Path, settings: Settings) -> None:
     calls: list[tuple[str, str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -6118,7 +6219,9 @@ def test_gh_merge_pr_merges_after_verifying_every_gate(
         if request.url.path == "/repos/octo/widget/rules/branches/main":
             return httpx.Response(
                 200,
-                json=[{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}],
+                json=[
+                    {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}
+                ],
             )
         if request.url.path == "/repos/octo/widget/pulls/4/reviews":
             return httpx.Response(
@@ -6259,12 +6362,12 @@ def test_gh_merge_pr_reports_enqueued_and_refuses_when_gate_fails(
     finally:
         _stop_loop(loop, thread)
     msg = str(exc.value)
-    assert "behind" in msg and "failing checks" in msg and "no human approval" in msg and "unresolved review thread" in msg
+    assert (
+        "behind" in msg and "failing checks" in msg and "no human approval" in msg and "unresolved review thread" in msg
+    )
 
 
-def test_gh_merge_pr_requires_capability_and_exact_head(
-    db: Database, tmp_path: Path, settings: Settings
-) -> None:
+def test_gh_merge_pr_requires_capability_and_exact_head(db: Database, tmp_path: Path, settings: Settings) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/octo/widget/pulls/4":
             return httpx.Response(200, json=_merge_pr_json(head_sha="newsha"))
@@ -6281,9 +6384,7 @@ def test_gh_merge_pr_requires_capability_and_exact_head(
     assert "head moved" in str(exc.value)
 
 
-def test_gh_merge_pr_skips_only_explicit_optional_checks(
-    db: Database, tmp_path: Path, settings: Settings
-) -> None:
+def test_gh_merge_pr_skips_only_explicit_optional_checks(db: Database, tmp_path: Path, settings: Settings) -> None:
     def make_handler(*, checks_payload: list[dict[str, Any]], rules_payload: list[dict[str, Any]]):
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/repos/octo/widget":
@@ -6297,13 +6398,18 @@ def test_gh_merge_pr_skips_only_explicit_optional_checks(
             if request.url.path == "/repos/octo/widget/pulls/4/reviews":
                 return httpx.Response(
                     200,
-                    json=[{"id": 7, "user": {"login": "alice"}, "body": "", "state": "APPROVED", "commit_id": "abc123"}],
+                    json=[
+                        {"id": 7, "user": {"login": "alice"}, "body": "", "state": "APPROVED", "commit_id": "abc123"}
+                    ],
                 )
             if request.url.path == "/graphql":
-                return httpx.Response(200, json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}})
+                return httpx.Response(
+                    200, json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
+                )
             if request.url.path == "/repos/octo/widget/pulls/4/merge":
                 return httpx.Response(200, json={"merged": True, "message": "Merged", "sha": "abc123"})
             return httpx.Response(404, json={"message": "unexpected"})
+
         return handler
 
     checks = [
@@ -6311,7 +6417,9 @@ def test_gh_merge_pr_skips_only_explicit_optional_checks(
         {"id": 2, "name": "ReviewFoundry", "status": "completed", "conclusion": "failure"},
     ]
     rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}]
-    bindings, loop, thread = _merge_pr_bindings(db, tmp_path / "ok", settings, make_handler(checks_payload=checks, rules_payload=rules))
+    bindings, loop, thread = _merge_pr_bindings(
+        db, tmp_path / "ok", settings, make_handler(checks_payload=checks, rules_payload=rules)
+    )
     try:
         tool = next(x for x in build(bindings) if x.name == "gh_merge_pr")
         with pytest.raises(RpcCommandError) as optional_err:
@@ -6349,7 +6457,9 @@ def test_gh_merge_pr_selects_allowed_method_and_omits_method_for_merge_queue(
             if request.url.path == "/repos/octo/widget/pulls/4/reviews":
                 return httpx.Response(
                     200,
-                    json=[{"id": 7, "user": {"login": "alice"}, "body": "", "state": "APPROVED", "commit_id": "abc123"}],
+                    json=[
+                        {"id": 7, "user": {"login": "alice"}, "body": "", "state": "APPROVED", "commit_id": "abc123"}
+                    ],
                 )
             if request.url.path == "/graphql":
                 body = json.loads(request.content)
@@ -6358,13 +6468,16 @@ def test_gh_merge_pr_selects_allowed_method_and_omits_method_for_merge_queue(
                         200,
                         json={"data": {"repository": {"pullRequest": {"isMergeQueueEnabled": queue_enabled}}}},
                     )
-                return httpx.Response(200, json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}})
+                return httpx.Response(
+                    200, json={"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
+                )
             if request.url.path == "/repos/octo/widget/pulls/4/merge":
                 merge_bodies.append(json.loads(request.content))
                 if queue_enabled:
                     return httpx.Response(200, json={"merged": False, "message": "queued to merge"})
                 return httpx.Response(200, json={"merged": True, "message": "Merged", "sha": "abc123"})
             return httpx.Response(404, json={"message": "unexpected"})
+
         return handler
 
     # Only squash is allowed: auto picks squash.
@@ -6372,9 +6485,7 @@ def test_gh_merge_pr_selects_allowed_method_and_omits_method_for_merge_queue(
     handler = make_handler(
         bodies,
         queue_enabled=False,
-        repo_json=_merge_repo_json(
-            allow_merge_commit=False, allow_squash_merge=True, allow_rebase_merge=False
-        ),
+        repo_json=_merge_repo_json(allow_merge_commit=False, allow_squash_merge=True, allow_rebase_merge=False),
     )
     bindings, loop, thread = _merge_pr_bindings(db, tmp_path / "squash", settings, handler)
     try:
@@ -6389,9 +6500,7 @@ def test_gh_merge_pr_selects_allowed_method_and_omits_method_for_merge_queue(
     queue_handler = make_handler(
         queue_bodies,
         queue_enabled=True,
-        repo_json=_merge_repo_json(
-            allow_merge_commit=False, allow_squash_merge=False, allow_rebase_merge=False
-        ),
+        repo_json=_merge_repo_json(allow_merge_commit=False, allow_squash_merge=False, allow_rebase_merge=False),
     )
     bindings, loop, thread = _merge_pr_bindings(db, tmp_path / "queue", settings, queue_handler)
     try:
@@ -6409,7 +6518,9 @@ def test_gh_post_comment_redacts_secrets_and_enforces_github_length(
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["body"] = json.loads(request.content)["body"]
-        return httpx.Response(201, json={"id": 999, "user": {"login": "carter_omp-bot"}, "body": "x", "created_at": "t"})
+        return httpx.Response(
+            201, json={"id": 999, "user": {"login": "carter_omp-bot"}, "body": "x", "created_at": "t"}
+        )
 
     monkeypatch.setenv("CARTER_OMP_TEST_SECRET_TOKEN", "super-secret-value-12345")
     bindings, loop, thread = _bindings(db, tmp_path / "redact", httpx.MockTransport(handler))

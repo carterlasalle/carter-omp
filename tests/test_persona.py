@@ -412,11 +412,8 @@ def test_kickoff_lists_duplicate_candidates_with_state() -> None:
     assert "gh_search_issues" in unknown.split("Closest matches", 1)[1].split("---", 1)[0]
 
 
-
 def test_system_prompt_has_github_voice_and_comment_discipline() -> None:
-    out = persona.system_append(
-        repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="carter-omp"
-    )
+    out = persona.system_append(repo=_Repo(), issue=_Issue(), workspace=_Workspace(), bot_login="carter-omp")
     assert "# Voice and comments on GitHub" in out
     assert "Lead with the point" in out
     assert "do not comment at all" in out
@@ -481,9 +478,7 @@ def test_followup_pr_prompt_carries_conversation_and_all_event_actions() -> None
 
 
 def test_review_prompts_include_recent_conversation_and_decision_criteria() -> None:
-    thread = (
-        ThreadMessage(kind="comment", author="alice", body="please check the null path", created_at="t"),
-    )
+    thread = (ThreadMessage(kind="comment", author="alice", body="please check the null path", created_at="t"),)
     kickoff = persona.kickoff_pr_review(repo=_Repo(), pr=_Pr(number=9), workspace=_Workspace(), thread=thread)
     assert "Recent PR conversation" in kickoff
     assert "please check the null path" in kickoff
@@ -495,12 +490,15 @@ def test_review_prompts_include_recent_conversation_and_decision_criteria() -> N
         comment_body="fix this",
         comment_path="a.py",
         comment_line_range=":L3",
+        comment_id=77,
         thread=thread,
     )
     assert "Recent PR conversation" in followup
     assert "please check the null path" in followup
     assert "Decide whether this comment is for you" in followup
     assert "If nothing is asked" in followup
+    assert "gh_reply_review_comment(comment_id=77" in followup
+    assert "comment id 77" in followup
 
 
 def test_render_thread_marks_edits() -> None:

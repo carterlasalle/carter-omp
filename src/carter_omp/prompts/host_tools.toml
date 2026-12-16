@@ -83,11 +83,24 @@ trigger = "The next run's situation in its own words — matched against the inc
 body = "The answer to inject verbatim: cause, fix, commands, paths, gotchas. Concrete and short."
 
 [gh_post_comment]
-description = "Post a comment on the inbound thread (PR for PR conversations/reviews, originating issue otherwise). Pass `number` ONLY to post elsewhere."
+description = "Post a top-level comment on the inbound thread (PR for PR conversations/reviews, originating issue otherwise). For an inline PR review comment, use `gh_reply_review_comment` so the reply lands in that comment's inline thread and resolves it. Pass `number` ONLY to post elsewhere."
 
 [gh_post_comment.parameters]
 body = "Markdown comment body."
 number = "Optional issue/PR override. Defaults to the inbound thread."
+
+[gh_reply_review_comment]
+description = "Reply inside an inline PR review comment's own thread (the inline box), then resolve that thread. Use the comment id from the Inline review comments section. Always use this for inline review comments instead of a top-level `gh_post_comment`."
+
+[gh_reply_review_comment.parameters]
+comment_id = "Review comment id from the Inline review comments section."
+body = "Concise inline reply: what changed and where, or why the comment does not apply. Point first, no filler."
+
+[gh_resolve_review_thread]
+description = "Resolve a PR review thread by id, like clicking Resolve on GitHub. Use after replying or when re-checking an already-addressed open thread. Thread id appears in the Open review threads section."
+
+[gh_resolve_review_thread.parameters]
+thread_id = "Review thread id from the Open review threads section."
 
 [gh_close_duplicate]
 description = "Close the originating issue as already tracked or already fixed: posts one comment headed `Duplicate of #N` (or `Fixed in <sha>`) plus `body`, labels it `duplicate`, and closes it (`duplicate` / `completed`). Requires `classify_issue` first. Refuses an issue a human reopened."

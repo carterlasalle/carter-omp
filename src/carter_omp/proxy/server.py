@@ -120,9 +120,6 @@ def _require_int(value: Any, field: str) -> int:
     return value
 
 
-_SAFE_REF_BODY_RE = re.compile(r"[A-Za-z0-9._/-]+")
-
-
 def _require_fetch_ref(value: Any) -> str:
     """Validate the base-branch ref for `/gh/v1/git/fetch_ref`.
 
@@ -1035,6 +1032,57 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(info))
 
+    # trace:v1 id=impl.proxy-reply-review-comment work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    @app.post("/gh/v1/reply_review_comment")
+    async def reply_review_comment(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        cfg: Settings = request.app.state.settings
+        token = _require_run_token(request, cfg)
+        repo = _require_str(data.get("repo"), "repo")
+        pr_number = _require_int(data.get("pr_number"), "pr_number")
+        comment_id = _require_int(data.get("comment_id"), "comment_id")
+        body = _require_str(data.get("body"), "body")
+        if pr_number <= 0 or comment_id <= 0:
+            raise HTTPException(400, "pr_number and comment_id must be positive")
+        _enforce_repo_scope(cfg, repo)
+        _require_run_cap(token, "comment")
+        _require_run_repo(token, repo)
+        _require_run_thread(token, pr_number)
+        github = _scoped_client(request, repo)
+        try:
+            threads = await github.get_review_threads(repo, pr_number)
+            if not any(comment.id == comment_id for thread in threads for comment in thread.comments):
+                raise HTTPException(404, "review comment not found on this pull request")
+            reply = await github.reply_review_comment(repo, pr_number, comment_id, body)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse(_serialize(reply))
+
+    # trace:v1 id=impl.proxy-resolve-review-thread work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+    @app.post("/gh/v1/resolve_review_thread")
+    async def resolve_review_thread(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        cfg: Settings = request.app.state.settings
+        token = _require_run_token(request, cfg)
+        repo = _require_str(data.get("repo"), "repo")
+        pr_number = _require_int(data.get("pr_number"), "pr_number")
+        thread_id = _require_str(data.get("thread_id"), "thread_id")
+        if pr_number <= 0:
+            raise HTTPException(400, "pr_number must be positive")
+        _enforce_repo_scope(cfg, repo)
+        _require_run_cap(token, "comment")
+        _require_run_repo(token, repo)
+        _require_run_thread(token, pr_number)
+        github = _scoped_client(request, repo)
+        try:
+            threads = await github.get_review_threads(repo, pr_number)
+            if not any(thread.id == thread_id for thread in threads):
+                raise HTTPException(404, "review thread not found on this pull request")
+            resolved = await github.resolve_review_thread(repo, pr_number, thread_id)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"thread_id": thread_id, "resolved": bool(resolved)})
+
     @app.post("/gh/v1/open_pull_request")
     async def open_pull_request(request: Request) -> JSONResponse:
         data = await _json_body(request)
@@ -1086,9 +1134,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         _require_run_thread(token, number)
         github = _scoped_client(request, repo)
         try:
-            result = await github.merge_pull_request(
-                repo, number, head_sha=head_sha, merge_method=merge_method
-            )
+            result = await github.merge_pull_request(repo, number, head_sha=head_sha, merge_method=merge_method)
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(result))
