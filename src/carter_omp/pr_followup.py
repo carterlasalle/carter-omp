@@ -223,7 +223,9 @@ def _is_edited(item: Any) -> bool:
 
 
 # trace:exempt reason=internal-detail
-def _approval_after(reviews: list[PullRequestReviewInfo], *, head_sha: str, settings: Settings, after: datetime) -> bool:
+def _approval_after(
+    reviews: list[PullRequestReviewInfo], *, head_sha: str, settings: Settings, after: datetime
+) -> bool:
     """Whether a human approved this head after `after` (a queue removal)."""
     for review in reviews:
         if _is_bot(review.author, settings):
@@ -279,7 +281,9 @@ async def _safe_optional[T](awaitable: Any, default: T, label: str, *, issue_key
     try:
         return await awaitable
     except GitHubError as exc:
-        log.warning("pr followup optional fetch failed", extra={"key": issue_key, "fetch": label, "err": str(exc)[:200]})
+        log.warning(
+            "pr followup optional fetch failed", extra={"key": issue_key, "fetch": label, "err": str(exc)[:200]}
+        )
         return default
 
 
@@ -375,12 +379,7 @@ async def collect_pr_followup_work(
     # -- feedback: humans batch for 120s, bot inline review comments dispatch immediately.
     human_feedback: list[tuple[str, Any]] = []
     bot_feedback: list[tuple[str, Any]] = []
-    thread_by_comment = {
-        comment.id: thread
-        for thread in (threads or [])
-        for comment in thread.comments
-        if comment.id
-    }
+    thread_by_comment = {comment.id: thread for thread in (threads or []) for comment in thread.comments if comment.id}
     for review_comment in review_comments:
         if not allowed_external_author(review_comment.author, settings=settings, repo=repo):
             continue
@@ -416,7 +415,9 @@ async def collect_pr_followup_work(
             continue
         if is_benign_reviewer_comment(issue_comment.author, issue_comment.body, settings=settings):
             continue
-        if ("comment", _revision_key(issue_comment)) in handled or claimed_elsewhere("comment", _revision_key(issue_comment)):
+        if ("comment", _revision_key(issue_comment)) in handled or claimed_elsewhere(
+            "comment", _revision_key(issue_comment)
+        ):
             continue
         human_feedback.append(("comment", issue_comment))
 
@@ -462,9 +463,7 @@ async def collect_pr_followup_work(
             if waited >= settings.pr_ci_debounce_seconds:
                 work.ci_key = ci_key
                 work.failed_checks = [
-                    check_summary.latest[name]
-                    for name in check_summary.failed
-                    if name in check_summary.latest
+                    check_summary.latest[name] for name in check_summary.failed if name in check_summary.latest
                 ]
                 work.workflow_runs = failing_runs
 
