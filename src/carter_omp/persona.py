@@ -590,6 +590,15 @@ def _clip_text(text: str, limit: int = 4000) -> str:
     return body[:limit].rstrip() + f"\n… ({len(body) - limit} more characters omitted)"
 
 
+# trace:v1 id=impl.persona-clip-tail work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _clip_tail(text: str, limit: int = 6000) -> str:
+    """Keep the end of a log tail; the failure summary lives in its final lines."""
+    body = text.strip()
+    if len(body) <= limit:
+        return body
+    return f"… ({len(body) - limit} earlier characters omitted)\n" + body[-limit:]
+
+
 # trace:v1 id=impl.persona-pr-followup-sections work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _render_pr_followup_sections(
     *,
@@ -646,7 +655,7 @@ def _render_pr_followup_sections(
             )
             tail = str(job.get("log_tail") or "").strip()
             if tail:
-                lines.append("```text\n" + _clip_text(tail, 6000) + "\n```")
+                lines.append("```text\n" + _clip_tail(tail, 6000) + "\n```")
         ci_parts.append("\n".join(lines))
     if ci_errors:
         ci_parts.append("Notes: " + "; ".join(ci_errors))

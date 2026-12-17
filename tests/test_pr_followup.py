@@ -357,6 +357,52 @@ def test_persona_followup_pr_renders_all_sections(settings: Settings, tmp_path: 
     assert "id 20" in prompt
 
 
+def test_persona_followup_pr_keeps_end_of_long_ci_log_tail(settings: Settings, tmp_path: Path) -> None:
+    settings.reviewer_bots_raw = ""
+    log_tail = (
+        '  File "engine.py", line 368, in _process_file\n' * 140
+        + "ImportError: cannot import name 'get_parser' from 'tree_sitter_language_pack'\n"
+    )
+    work = SimpleNamespace(
+        pr=_pr(head_sha="abc123", base_ref="main"),
+        conflict_key=None,
+        review_comments=[],
+        reviews=[],
+        comments=[],
+        ci_failures=[
+            {
+                "id": 100,
+                "name": "CI",
+                "conclusion": "failure",
+                "html_url": "run-url",
+                "jobs": [
+                    {
+                        "name": "test",
+                        "conclusion": "failure",
+                        "html_url": "job-url",
+                        "failed_steps": ["pytest"],
+                        "log_tail": log_tail,
+                    }
+                ],
+            }
+        ],
+        ci_errors=[],
+    )
+    prompt = persona.followup_pr(
+        repo=RepoInfo("octo/widget", "main", "c", False),
+        pr=work.pr,
+        workspace=_workspace(tmp_path),
+        conflict=False,
+        review_comments=work.review_comments,
+        reviews=work.reviews,
+        comments=work.comments,
+        ci_failures=work.ci_failures,
+        ci_errors=work.ci_errors,
+    )
+    assert "ImportError: cannot import name 'get_parser'" in prompt
+    assert "earlier characters omitted" in prompt
+
+
 def test_worker_terminal_action_treats_pr_followup_like_comment() -> None:
     assert worker._terminal_action_reached(task_kind="handle_pr_followup", tools_called={"gh_post_comment"})
     assert worker._terminal_action_reached(task_kind="handle_pr_followup", tools_called={"gh_reply_review_comment"})
