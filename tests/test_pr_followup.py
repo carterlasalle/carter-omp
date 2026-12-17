@@ -656,6 +656,50 @@ async def test_resolved_review_thread_comments_only_requeue_when_edited(db: Data
 
 
 @pytest.mark.asyncio
+async def test_collect_pr_followup_work_skips_failed_ci_when_ci_fix_disabled(db: Database, settings: Settings) -> None:
+    settings.pr_ci_debounce_seconds = 0
+    settings.disabled_features_raw = "octo/widget:ci_fix"
+    gh = _FollowupGitHub(
+        pr=_pr(),
+        check_runs=[
+            CheckRunInfo(1, "Ruff C901 complexity (advisory)", "completed", "failure", "u"),
+        ],
+    )
+    work = await collect_pr_followup_work(
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#42",
+        now=datetime(2026, 1, 10, tzinfo=UTC),
+    )
+    assert work is not None
+    assert work.ci_key is None
+    assert work.failed_checks == []
+    assert work.workflow_runs == []
+    assert not work.has_work
+
+    # Workflow-run fallback is suppressed by the same switch.
+    gh.check_runs = []
+    gh.runs = [WorkflowRunInfo(100, "CI", "pull_request", "completed", "failure", "b", "abc123", "u", 1, "t")]
+    fallback = await collect_pr_followup_work(
+        github=gh,
+        db=db,
+        settings=settings,
+        repo="octo/widget",
+        pr_number=9,
+        issue_key_value="octo/widget#43",
+        now=datetime(2026, 1, 10, tzinfo=UTC),
+    )
+    assert fallback is not None
+    assert fallback.ci_key is None
+    assert fallback.failed_checks == []
+    assert fallback.workflow_runs == []
+    assert not fallback.has_work
+
+
+@pytest.mark.asyncio
 async def test_ci_signature_debounces_and_changes_with_head(db: Database, settings: Settings) -> None:
     settings.pr_ci_debounce_seconds = 60
     t0 = datetime(2026, 1, 10, tzinfo=UTC)
