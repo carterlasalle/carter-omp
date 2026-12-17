@@ -116,12 +116,23 @@ def test_merge_blockers_can_skip_optional_check_but_never_required() -> None:
         CheckRunInfo(1, "test", "completed", "success", "u"),
         CheckRunInfo(2, "ReviewFoundry", "completed", "failure", "u"),
     ]
-    assert merge_blockers(
-        _pr(), checks=checks, required_checks=["test"], reviews=[_approve()], threads=[],
-        skip_optional_checks=["ReviewFoundry"],
-    ) == []
+    assert (
+        merge_blockers(
+            _pr(),
+            checks=checks,
+            required_checks=["test"],
+            reviews=[_approve()],
+            threads=[],
+            skip_optional_checks=["ReviewFoundry"],
+        )
+        == []
+    )
     blocked = merge_blockers(
-        _pr(), checks=checks, required_checks=["test"], reviews=[_approve()], threads=[],
+        _pr(),
+        checks=checks,
+        required_checks=["test"],
+        reviews=[_approve()],
+        threads=[],
         skip_optional_checks=["test"],
     )
     assert any("failing checks: ReviewFoundry" in item for item in blocked) or blocked
