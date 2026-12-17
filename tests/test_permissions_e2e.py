@@ -335,6 +335,30 @@ def test_git_pool_metadata_survives_root_push_and_retry_slot(
     assert retry_head != first_head
 
 
+def test_reclaim_preserves_tracked_node_modules_in_slot_owned_worktree(
+    slot_tmp_path: Path,
+    upstream_repo: Path,
+    db: Database,
+    tool_loop: asyncio.AbstractEventLoop,
+) -> None:
+    """The root-run reclaim probe must read a slot-owned checkout as safe."""
+    _require_linux_root_toolchain()
+    workspaces = slot_tmp_path / "workspaces"
+    workspace = _ensure_workspace(workspaces, upstream_repo, number=103, slot_uid=_SLOT_ONE)
+    bindings = _bindings(db=db, tool_loop=tool_loop, workspace=workspace, upstream=upstream_repo, slot_uid=_SLOT_ONE)
+    _write_as_slot(bindings, ".codeops/plugin/node_modules/pkg.js", "tracked tooling\n")
+    _run_ok(bindings, ["git", "add", ".codeops/plugin/node_modules/pkg.js"])
+    _run_ok(bindings, ["git", "commit", "-m", "track tooling node_modules"])
+
+    manager = SandboxManager(workspaces, transport=LocalGitTransport(token=None))
+    assert manager.reclaim_workspace_caches(repo=_REPO, number=103) is True
+
+    tracked = workspace.repo_dir / ".codeops/plugin/node_modules/pkg.js"
+    assert tracked.exists()
+    status = _run_ok(bindings, ["git", "status", "--porcelain", "--untracked-files=normal"])
+    assert "D .codeops/plugin/node_modules/pkg.js" not in status.stdout
+
+
 def _prepare_shared_natives_cache(slot_tmp_path: Path) -> NativesCache:
     """Provision a root-only shared cache."""
     cache_root = slot_tmp_path / "cache" / "omp-natives"

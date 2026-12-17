@@ -956,16 +956,29 @@ def _node_modules_is_reclaimable(repo_dir: Path, candidate: Path) -> bool:
     Dependency installs are untracked by convention, but some checkouts track
     tooling trees that happen to be named ``node_modules`` (e.g.
     ``.codeops/plugin/node_modules``). Reclaiming one of those deletes tracked
-    files out from under the worktree and trips integrity guards. A checkout
-    that is not a git repo (or a failed probe) keeps the old behavior and
-    stays reclaimable.
+    files out from under the worktree and trips integrity guards. The probe
+    must whitelist the worktree as a safe directory: the orchestrator runs as
+    root over slot-owned checkouts, and git refuses to inspect a foreign-owned
+    repo with "detected dubious ownership". A checkout that is not a git repo
+    stays reclaimable; a git checkout whose probe fails is skipped rather than
+    failing open and deleting tracked files.
     """
     try:
         rel = candidate.relative_to(repo_dir).as_posix()
     except ValueError:
         return True
-    probe = _safe_run(["git", "ls-files", "--", rel], cwd=repo_dir)
+    probe = _safe_run(
+        ["git", "ls-files", "--", rel],
+        cwd=repo_dir,
+        env=_git_env_for_repo(repo_dir),
+    )
     if probe.returncode != 0:
+        if (repo_dir / ".git").exists():
+            log.warning(
+                "skipping reclaim: git ls-files probe failed",
+                extra={"path": str(candidate), "rc": probe.returncode, "err": (probe.stderr or "")[:200]},
+            )
+            return False
         return True
     if probe.stdout.strip():
         log.info("skipping reclaim of tracked node_modules", extra={"path": str(candidate)})

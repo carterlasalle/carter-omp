@@ -2656,6 +2656,52 @@ def test_reclaim_workspace_caches_preserves_tracked_node_modules(tmp_path: Path)
     assert not (ws_root / "repo/packages/tui/node_modules").exists()
 
 
+def test_reclaim_tracked_node_modules_probe_whitelists_safe_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Root orchestrator over a slot-owned worktree: git refuses to inspect the
+    # repo unless safe.directory names it. The tracked-files guard must pass
+    # that overlay instead of failing open and deleting tracked files.
+    from carter_omp import sandbox as sandbox_mod
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_root = _seed_reclaimable_workspace(mgr, "octo/widget", 10)
+    repo_dir = ws_root / "repo"
+    tracked = repo_dir / ".codeops/plugin/node_modules/pkg.js"
+    tracked.parent.mkdir(parents=True)
+    tracked.write_text("x", encoding="utf-8")
+    _git(["init", "-q", "."], cwd=repo_dir)
+    _git(
+        ["-c", "user.email=t@t", "-c", "user.name=t", "add", ".codeops/plugin/node_modules/pkg.js"],
+        cwd=repo_dir,
+    )
+    _git(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], cwd=repo_dir)
+
+    real_safe_run = sandbox_mod._safe_run
+
+    def fake_safe_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["git", "ls-files"]:
+            env = kwargs.get("env")
+            safe_dirs: set[str] = set()
+            if isinstance(env, dict):
+                for index in range(int(env.get("GIT_CONFIG_COUNT", 0))):
+                    if env.get(f"GIT_CONFIG_KEY_{index}") == "safe.directory":
+                        safe_dirs.add(str(env.get(f"GIT_CONFIG_VALUE_{index}")))
+            if str(repo_dir) not in safe_dirs:
+                return subprocess.CompletedProcess(
+                    cmd, 128, "", f"fatal: detected dubious ownership in repository at '{repo_dir}'"
+                )
+        return real_safe_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sandbox_mod, "_safe_run", fake_safe_run)
+
+    assert mgr.reclaim_workspace_caches(repo="octo/widget", number=10) is True
+
+    assert tracked.exists()
+    assert not (repo_dir / "node_modules").exists()
+    assert not (repo_dir / "packages/tui/node_modules").exists()
+
+
 def test_ensure_workspace_refreshes_review_worktree_to_the_new_pr_head(tmp_path: Path, upstream_repo: Path) -> None:
     """A re-review must inspect the PR's *current* head, not the original one.
 
