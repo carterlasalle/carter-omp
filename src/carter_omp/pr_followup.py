@@ -200,7 +200,7 @@ class PrFollowupWork:
         if not keys:
             return ""
         encoded = json.dumps(keys, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha1(encoded).hexdigest()[:16]
+        return hashlib.sha1(encoded, usedforsecurity=False).hexdigest()[:16]
 
 
 # trace:exempt reason=internal-detail
@@ -210,7 +210,7 @@ def _revision_key(item: Any) -> str:
     created = str(getattr(item, "created_at", "") or "")
     updated = str(getattr(item, "updated_at", "") or "")
     if created and updated and updated != created:
-        digest = hashlib.sha1(f"{updated}:{getattr(item, 'body', '')}".encode()).hexdigest()[:8]
+        digest = hashlib.sha1(f"{updated}:{getattr(item, 'body', '')}".encode(), usedforsecurity=False).hexdigest()[:8]
         return f"{item_id}@{digest}"
     return item_id
 

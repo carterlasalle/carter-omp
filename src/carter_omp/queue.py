@@ -570,7 +570,7 @@ class WorkerPool:
                     continue
                 work = fresh
             fingerprint = work.fingerprint()
-            digest = hashlib.sha1(f"{row.key}:{fingerprint}".encode()).hexdigest()[:24]
+            digest = hashlib.sha1(f"{row.key}:{fingerprint}".encode(), usedforsecurity=False).hexdigest()[:24]
             delivery_id = f"prwatch-{digest}"
             existing = await asyncio.to_thread(self.db.get_event, delivery_id)
             replacing_failed = False
