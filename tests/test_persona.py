@@ -386,6 +386,14 @@ def test_authority_section_only_for_maintainer_triggers() -> None:
     assert "`label`" in block
     assert "do not defer" in block
     assert "maintainer judgment" in block
+    assert "Make the call, do the work" not in block
+    assert "does not itself authorize implementation" in block
+
+    authorized = authority_section(
+        actor="carterlasalle", trigger_kind="mention", is_maintainer=True, implementation_authorized=True
+    )
+    assert "Make the call, do the work" in authorized
+    assert "does not itself authorize implementation" not in authorized
 
 
 def test_kickoff_lists_duplicate_candidates_with_state() -> None:

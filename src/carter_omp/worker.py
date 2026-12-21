@@ -1413,6 +1413,7 @@ def _run_rpc_blocking(
         trigger_kind=str(getattr(inputs.trigger, "trigger_kind", "") or ""),
         is_maintainer=str(getattr(inputs.trigger, "actor_login", "") or "").lower()
         in inputs.settings.maintainer_logins,
+        implementation_authorized=bool(directive is not None and directive.authorizes_impl),
     )
     if authority:
         policy_blocks.append(authority)

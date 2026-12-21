@@ -191,24 +191,40 @@ def system_append(
 
 
 # trace:v1 id=impl.persona-authority work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
-def authority_section(*, actor: str, trigger_kind: str, is_maintainer: bool) -> str:
+def authority_section(
+    *,
+    actor: str,
+    trigger_kind: str,
+    is_maintainer: bool,
+    implementation_authorized: bool | None = None,
+) -> str:
     """Tell the run who authorized it, when that person is a maintainer.
 
     The model's default caution is to hand decisions back ("deferring to
     maintainers"), which is right for a drive-by commenter and absurd when the
-    maintainer is the one who labeled the issue. The request IS the decision.
+    maintainer is the one who labeled the issue. The request IS the decision,
+    but only a trigger that authorizes implementation may promise PR work.
     """
     if not actor or not is_maintainer:
         return ""
-    return (
+    if implementation_authorized is None:
+        implementation_authorized = trigger_kind == "mention"
+    base = (
         "<authority>\n"
         f"This run was requested by `{actor}` via a `{trigger_kind}` trigger, and they are a "
         "maintainer of this deployment. That request is the maintainer decision: do not defer "
         "the call back to maintainers, do not ask whether they want it fixed, and never describe "
-        "the outcome as left to maintainer judgment. Make the call, do the work, and justify it "
-        "in the PR body.\n"
-        "</authority>"
+        "the outcome as left to maintainer judgment."
     )
+    if implementation_authorized:
+        tail = " Make the call, do the work, and justify it in the PR body."
+    else:
+        tail = (
+            " This trigger starts the run but does not itself authorize implementation: follow "
+            "the classification workflow, and do not implement or open a PR for an `enhancement` "
+            "or `proposal` without an explicit go-ahead."
+        )
+    return f"{base}{tail}\n</authority>"
 
 
 # trace:v1 id=impl.persona-root-cause work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
