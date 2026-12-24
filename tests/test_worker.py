@@ -315,6 +315,36 @@ async def test_run_task_preserves_impl_authorized_when_resuming(
     assert _FakeRpcClient.instances[0].kwargs["extra_args"] == ("--continue", "--no-extensions")
 
 
+def test_label_trigger_authority_does_not_promise_pr(tmp_path: Path, settings: Settings) -> None:
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    inputs.trigger = SimpleNamespace(actor_login="carterlasalle", trigger_kind="label", action="labeled")
+    worker._run_rpc_blocking(
+        inputs,
+        task_kind="triage_issue",
+        prompt="x",
+        bindings=bindings,  # type: ignore[arg-type]
+    )
+    prompt = _FakeRpcClient.instances[0].kwargs["append_system_prompt"]
+    assert "<authority>" in prompt
+    assert "does not itself authorize implementation" in prompt
+    assert "Make the call, do the work" not in prompt
+
+
+def test_authorized_directive_authority_permits_pr(tmp_path: Path, settings: Settings) -> None:
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    inputs.trigger = SimpleNamespace(actor_login="carterlasalle", trigger_kind="mention", action="created")
+    worker._run_rpc_blocking(
+        inputs,
+        task_kind="triage_issue",
+        prompt="x",
+        bindings=bindings,  # type: ignore[arg-type]
+        directive=worker.DirectiveInfo(body="go ahead", author="carterlasalle", authorizes_impl=True),
+    )
+    prompt = _FakeRpcClient.instances[0].kwargs["append_system_prompt"]
+    assert "Make the call, do the work" in prompt
+    assert "does not itself authorize implementation" not in prompt
+
+
 def _trigger(*, capabilities) -> Any:
     from datetime import UTC, datetime
 
