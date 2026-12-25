@@ -450,7 +450,10 @@ async def collect_pr_followup_work(
     check_summary = summarize_checks(checks, required)
     ci_sig = _ci_signature(pr.head_sha, list(checks), failing_runs)
     work.ci_signature = ci_sig
-    has_failed_ci = bool(check_summary.failed) or (not checks and bool(failing_runs))
+    # Operator-disabled CI repair still displays check state for merge gates, but
+    # must not queue CI follow-up work or demand a repair on every push.
+    ci_fix_enabled = settings.feature_enabled(repo, "ci_fix")
+    has_failed_ci = ci_fix_enabled and (bool(check_summary.failed) or (not checks and bool(failing_runs)))
     if has_failed_ci:
         ci_key = f"{pr.head_sha}:{ci_sig}"
         if ("ci", ci_key) not in handled and not claimed_elsewhere("ci", ci_key):
