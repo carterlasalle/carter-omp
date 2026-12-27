@@ -192,6 +192,30 @@ tenth is `c4d3204` itself, recorded below.
   gate and `persona.kickoff` keeps carter's `thread=` param with `candidates`
   defaulting to `None`. `AGENTS.md`/`README.md` one-liners have no carter
   counterpart (bug-corpus pointer / no duplicate section). Fixes carter-omp#112.
+- `80c3d4cb8ceb6ad063630d85169f8a553d422207` (2026-12-18; watch notices
+  carter-omp#136 / #137) `Merge PR #23222: robomp: keep SQLite calls off the
+  event loop so the dashboard stops wedging on "syncing…"` — ports
+  `daff5fb1eef` (`sync_repo` watermark/upsert DB calls via
+  `asyncio.to_thread` with a batch `_ingest` helper), `f308d476cd0` (webhook
+  `ingest_webhook_payload` / `record_event` off the event loop), and
+  `499a2c49220` (`github_events.route` incl. `resolve_issue_from_pr`,
+  `cancel_pending_closure`, `admit_submission`, remaining webhook
+  `record_event` calls via `asyncio.to_thread`; `upsert_issue_index` conflict
+  update gains `WHERE excluded.updated_at >= issue_index.updated_at` so a
+  stale reconcile snapshot cannot clobber a newer webhook row; regression
+  tests for stale snapshots, webhook races, and loop responsiveness). Carter's
+  webhook path also offloads its carter-specific SQLite writes
+  (`db.set_issue_state` on deleted/transferred, `_record_decision_and_run`,
+  stop-path `record_event`), and `IssueIndexSync.tick` / `prune_repo` offload
+  their DB calls (`repos`, `issue_index_last_pruned`, `prune_issue_index`,
+  `abandon_missing_issues`, `set_issue_index_last_pruned`) for the same
+  root cause. Ported to `src/carter_omp/db.py`, `src/carter_omp/issue_index.py`,
+  `src/carter_omp/server.py`, and `tests/test_issue_index.py`. The other
+  commits listed by these notices (`ade4d525ea`, `c516564b3e`,
+  `e032f954c9`, `b16ab958a5`, `25a1c0e12e`) were already ported via
+  carter-omp#112 / #115. Fixes carter-omp#137; also covers carter-omp#136's
+  `80c3d4cb` checkpoint.
+
 ### Reviewed, not ported
 
 - `6647b0bf145cbc409a4d37d7911e52e1d660ad84` (2026-09-24) `chore: branding` —
@@ -377,3 +401,10 @@ tenth is `c4d3204` itself, recorded below.
   + `--chrome`, `gh_push_branch` base override, duplicate-close flow, and the
   user-caused merit gate. Verified against `main` (`902caba9d3`): no new
   diff; nothing to port. Fixes carter-omp#126.
+- `7aad50fb382fe6ee4a49802ddfc997d464278cc9` (2026-12-20; watch notice
+  carter-omp#137) `chore: moved roboomp to stencil-hq/roboomp` — deletes
+  `python/robomp` from the oh-my-pi monorepo (moved to
+  `stencil-hq/roboomp`) and updates root CI/package/docs references
+  (`Dockerfile.robomp`, `package.json`, `bun.lock`, `nix/bun.nix`, etc.); no
+  `python/robomp` code change to port. No carter counterpart for the root
+  monorepo files. Future upstream watch notices for this path will stop.
