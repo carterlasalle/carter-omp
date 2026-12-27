@@ -408,3 +408,20 @@ tenth is `c4d3204` itself, recorded below.
   (`Dockerfile.robomp`, `package.json`, `bun.lock`, `nix/bun.nix`, etc.); no
   `python/robomp` code change to port. No carter counterpart for the root
   monorepo files. Future upstream watch notices for this path will stop.
+- `ade4d525ea08cf45e10d54e2f77f85c54e8b79cc` (2026-12-27; this watch notice,
+  carter-omp#131) — reviewed the ten listed `python/robomp` commits
+  (`8766055050` through `ade4d525ea`): every one is already on `main` via the
+  carter-omp#112 (`896baa81f87`), carter-omp#115 (`01e750fea6`), and
+  carter-omp#126 (`220c34bc89`) reviews — duplicate-close flow
+  (`8766055050`), user-caused merit gate (`068535f989`), `gh_push_branch`
+  base override (`b886e84355`), shared chrome harness (`6e91ece936` /
+  `b1a3ae0b07`), single-addon natives triple (`25a1c0e12e`), paused-pool
+  status-contract tests (`b16ab958a5` / `e032f954c9`, merge `896baa81f8`),
+  bounded interrupted-delivery recovery (`c516564b3e`), and pre-execute
+  host-tool rejection audit + `classify_pr` gate (`ade4d525ea`). Verified
+  against `main` (`e4861b43668`): `tests/paused_pool.py`,
+  `web/scripts/chrome-harness.ts`, `target_triple()` in `natives_cache.py`,
+  `entered_tool_calls` / `classify_pr` gate in `host_tools.py` + `worker.py`,
+  `crash_count` / `resume_on_start` in `db.py`, and the `gh_push_branch`
+  `base` schema/prompt are all present. No new diff; nothing to port. Fixes
+  carter-omp#131.
