@@ -764,6 +764,29 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
     }
 
 
+# trace:v1 id=impl.sandbox--ensure-runtime-dir work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _ensure_runtime_dir(path: Path, *, mode: int | None = None) -> None:
+    """Create a runtime dir, replacing any symlink or non-directory at ``path``.
+
+    ``mkdir(exist_ok=True)`` accepts an existing symlink to a directory, which
+    would let a planted link redirect writes outside the workspace and escape
+    ``_chown_workspace`` (recursive chown does not follow symlinks): the target
+    stays root-owned and slot-side writes hit EACCES. Unlink anything that is
+    not a real directory before creating the path.
+    """
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISDIR(st.st_mode):
+            path.unlink()
+    if mode is None:
+        path.mkdir(parents=True, exist_ok=True)
+    else:
+        path.mkdir(mode=mode, parents=True, exist_ok=True)
+
+
 # trace:v1 id=impl.sandbox--provision-runtime-dirs work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _provision_runtime_dirs(ws_root: Path) -> None:
     """Create the runtime dirs that ``_chown_workspace`` will hand to the slot.
@@ -778,25 +801,19 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
     hit EACCES creating ``.omp-xdg/cache/npm/_cacache`` and MCP servers died
     at startup (carter-omp#147).
 
-    Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place).
+    Symlink-safe on every runtime path: a planted non-directory is replaced
+    before creation so writes cannot escape the workspace or the chown sweep.
     """
-    tmpdir = ws_root / ".omp-tmp"
-    try:
-        st = tmpdir.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISDIR(st.st_mode):
-            tmpdir.unlink()
-    tmpdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _ensure_runtime_dir(ws_root / ".omp-tmp", mode=0o700)
 
     xdg_root = ws_root / ".omp-xdg"
+    _ensure_runtime_dir(xdg_root)
     for sub in ("data", "state", "cache", "config"):
         base = xdg_root / sub
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "omp").mkdir(parents=True, exist_ok=True)
+        _ensure_runtime_dir(base)
+        _ensure_runtime_dir(base / "omp")
     for runtime_cache in ("bun-install", "corepack", "npm"):
-        (xdg_root / "cache" / runtime_cache).mkdir(parents=True, exist_ok=True)
+        _ensure_runtime_dir(xdg_root / "cache" / runtime_cache)
 
 
 # trace:v1 id=impl.sandbox--grant-group-bits work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP

@@ -264,10 +264,12 @@ def test_slot_workspace_runs_bun_biome_cargo_and_git_after_root_reentry(
     stale_bun_cache.chmod(0o700)
     stale_marker.chmod(0o600)
     stale_npm_cache = first.root / ".omp-xdg" / "cache" / "npm"
-    stale_npm_cache.mkdir(parents=True, exist_ok=True)
-    stale_npm_cache.chmod(0o700)
     stale_corepack_cache = first.root / ".omp-xdg" / "cache" / "corepack"
-    stale_corepack_cache.mkdir(parents=True, exist_ok=True)
+    assert stale_npm_cache.is_dir()
+    assert stale_corepack_cache.is_dir()
+    os.chown(stale_npm_cache, 0, 0)
+    os.chown(stale_corepack_cache, 0, 0)
+    stale_npm_cache.chmod(0o700)
     stale_corepack_cache.chmod(0o700)
 
     workspace = _ensure_workspace(

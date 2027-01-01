@@ -867,7 +867,45 @@ def test_provision_runtime_dirs_replaces_tmpdir_symlink_and_creates_xdg_tree(tmp
         assert base.is_dir()
         assert (base / "omp").is_dir()
     for runtime_cache in ("bun-install", "corepack", "npm"):
-        assert (tmp_path / ".omp-xdg" / "cache" / runtime_cache).is_dir()
+        path = tmp_path / ".omp-xdg" / "cache" / runtime_cache
+        assert path.is_dir()
+        assert not path.is_symlink()
+
+
+def test_provision_runtime_dirs_replaces_symlinked_cache_roots_without_touching_targets(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_text("keep\n", encoding="utf-8")
+    cache = tmp_path / ".omp-xdg" / "cache"
+    cache.mkdir(parents=True)
+    for runtime_cache in ("bun-install", "corepack", "npm"):
+        (cache / runtime_cache).symlink_to(outside, target_is_directory=True)
+
+    _provision_runtime_dirs(tmp_path)
+
+    for runtime_cache in ("bun-install", "corepack", "npm"):
+        path = cache / runtime_cache
+        assert path.is_dir()
+        assert not path.is_symlink()
+    assert sorted(p.name for p in outside.iterdir()) == ["keep.txt"]
+    assert keep.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_provision_runtime_dirs_replaces_symlinked_xdg_root_without_touching_target(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_text("keep\n", encoding="utf-8")
+    (tmp_path / ".omp-xdg").symlink_to(outside, target_is_directory=True)
+
+    _provision_runtime_dirs(tmp_path)
+
+    xdg_root = tmp_path / ".omp-xdg"
+    assert xdg_root.is_dir()
+    assert not xdg_root.is_symlink()
+    assert (xdg_root / "cache" / "npm").is_dir()
+    assert sorted(p.name for p in outside.iterdir()) == ["keep.txt"]
 
 
 def test_safe_directory_env_scopes_single_repo_path(tmp_path: Path) -> None:
