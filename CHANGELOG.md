@@ -118,6 +118,14 @@ versions are `Unreleased` until the first tagged release.
   human never triggers, and neither does `unassigned`.
 
 ### Fixed
+- **Slot-side npm and corepack caches are provisioned before the workspace chown.**
+  `_provision_runtime_dirs` created `.omp-xdg/cache/bun-install` but not
+  `corepack` or `npm`, so `_prepare_slot_runtime_env` created those later from
+  the root orchestrator process — after `_chown_workspace` — leaving them
+  root-owned. A slot-run `npx` (the `sentry` MCP server) then died with
+  `EACCES … mkdir .omp-xdg/cache/npm/_cacache` and the server stayed
+  disconnected at startup (carter-omp#147). Both cache roots are now created in
+  the pre-chown sweep alongside `bun-install`.
 - **Queued events waiting for a concurrency slot no longer report as running.** The dispatcher now acquires a slot before claiming the next event, so slot-waiting rows stay `queued` with `started_at` unset and do not appear in `running_events`; `started_at` marks actual execution. Stopping the pool interrupts a slot wait immediately.
 - **Adopted review branches no longer trip the push identity gate on the inherited PR history.** The gate (and the co-author-trailer normalizer) excluded only commits reachable from an `origin/*` ref, but an adopted PR head can live on no such ref — a fork head arrives via `FETCH_HEAD` only, a same-repo head whose branch was since deleted is pruned away — so all of the human-authored base landed in the identity scan and the run was told to `amend --reset-author` work it must not rewrite (`mockingbird#413`: four author commits listed, run stalled, maintainer pushed by hand). `adopt_review_workspace` now records the inherited head in local-only `refs/carter-omp/base/<branch>` (moved on re-adoption, never pushed — the push refspec ships just the branch), and the unpushed range anchors there when it still ancestors `HEAD`, falling back to the remote-reachability form otherwise. Fixes #61.
 

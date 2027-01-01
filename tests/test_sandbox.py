@@ -866,7 +866,8 @@ def test_provision_runtime_dirs_replaces_tmpdir_symlink_and_creates_xdg_tree(tmp
     ):
         assert base.is_dir()
         assert (base / "omp").is_dir()
-    assert (tmp_path / ".omp-xdg" / "cache" / "bun-install").is_dir()
+    for runtime_cache in ("bun-install", "corepack", "npm"):
+        assert (tmp_path / ".omp-xdg" / "cache" / runtime_cache).is_dir()
 
 
 def test_safe_directory_env_scopes_single_repo_path(tmp_path: Path) -> None:

@@ -773,6 +773,10 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
     ``_prepare_slot_runtime_env`` would create them later from the orchestrator
     process — leaving root-owned cache roots that bun/biome/cargo cannot
     chmod/utime, the original source of the recurring permission failures.
+    That includes the HOME-hardcoding ``corepack`` and ``npm`` caches: when
+    omitted here they were created as root after the chown, so slot-side npx
+    hit EACCES creating ``.omp-xdg/cache/npm/_cacache`` and MCP servers died
+    at startup (carter-omp#147).
 
     Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place).
     """
@@ -791,7 +795,8 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
         base = xdg_root / sub
         base.mkdir(parents=True, exist_ok=True)
         (base / "omp").mkdir(parents=True, exist_ok=True)
-    (xdg_root / "cache" / "bun-install").mkdir(parents=True, exist_ok=True)
+    for runtime_cache in ("bun-install", "corepack", "npm"):
+        (xdg_root / "cache" / runtime_cache).mkdir(parents=True, exist_ok=True)
 
 
 # trace:v1 id=impl.sandbox--grant-group-bits work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
