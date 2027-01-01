@@ -115,6 +115,39 @@ def _stage_pool(cfg: Settings, upstream: Path, repo: str = "octo/widget") -> Pat
     return pool_dir
 
 
+def _missing_object_oids(repo: Path, rev: str) -> list[str]:
+    proc = _git(["rev-list", "--objects", "--missing=print", "--no-object-names", "-n1", rev], repo)
+    return [line[1:] for line in proc.stdout.splitlines() if line.startswith("?")]
+
+
+def _stage_pool_with_missing_tip_trees(cfg: Settings, upstream: Path) -> tuple[Path, str]:
+    """Stage a pool with an ``origin/main`` tip fetched ``--filter=tree:0``."""
+    _git(["-C", str(upstream), "config", "uploadpack.allowFilter", "true"], upstream.parent)
+    _git(["-C", str(upstream), "config", "uploadpack.allowAnySHA1InWant", "true"], upstream.parent)
+    pool = _stage_pool(cfg, upstream)
+    contrib = upstream.parent / "contrib"
+    _git(["clone", f"file://{upstream}", str(contrib)], upstream.parent)
+    (contrib / "pkg" / "deep").mkdir(parents=True)
+    (contrib / "pkg" / "deep" / "leaf.txt").write_text("leaf\n", encoding="utf-8")
+    _git(["-C", str(contrib), "add", "."], upstream.parent)
+    _git(["-C", str(contrib), "commit", "-m", "nested tip"], upstream.parent)
+    tip = _git(["-C", str(contrib), "rev-parse", "HEAD"], upstream.parent).stdout.strip()
+    _git(["-C", str(contrib), "push", "origin", "main"], upstream.parent)
+    _git(
+        [
+            "-C",
+            str(pool),
+            "fetch",
+            "--no-tags",
+            "--filter=tree:0",
+            f"file://{upstream}",
+            f"{tip}:refs/remotes/origin/main",
+        ],
+        upstream.parent,
+    )
+    return pool, tip
+
+
 def _bare_has_branch(bare: Path, branch: str) -> bool:
     proc = subprocess.run(
         ["git", "-C", str(bare), "branch", "--list", branch],
@@ -2085,11 +2118,13 @@ async def test_git_backfill_commit_rejects_invalid_oid(proxy_settings: Settings,
     assert resp.status_code == 400, resp.text
 
 
-async def test_git_backfill_commit_accepts_existing_commit(proxy_settings: Settings, upstream_repo: Path) -> None:
-    pool = _stage_pool(proxy_settings, upstream_repo)
-    head = _git(["-C", str(pool), "rev-parse", "origin/main"], pool).stdout.strip()
+async def test_git_backfill_commit_materializes_missing_tip_trees(
+    proxy_settings: Settings, upstream_repo: Path
+) -> None:
+    pool, tip = _stage_pool_with_missing_tip_trees(proxy_settings, upstream_repo)
+    assert _missing_object_oids(pool, tip), "precondition: tree:0 fetch must defer tip trees"
     app = _build_app(proxy_settings)
-    body = json.dumps({"repo": "octo/widget", "commit": head}).encode()
+    body = json.dumps({"repo": "octo/widget", "commit": tip}).encode()
     async with await _async_client(app) as client:
         resp = await client.post(
             "/gh/v1/git/backfill_commit",
@@ -2100,6 +2135,26 @@ async def test_git_backfill_commit_accepts_existing_commit(proxy_settings: Setti
             },
         )
     assert resp.status_code == 200, resp.text
+    assert _missing_object_oids(pool, tip) == []
+
+
+async def test_git_backfill_commit_uses_dedicated_timeout(proxy_settings: Settings, upstream_repo: Path) -> None:
+    pool, tip = _stage_pool_with_missing_tip_trees(proxy_settings, upstream_repo)
+    assert _missing_object_oids(pool, tip)
+    proxy_settings.github_proxy_git_timeout_seconds = 0.001
+    app = _build_app(proxy_settings)
+    body = json.dumps({"repo": "octo/widget", "commit": tip}).encode()
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/git/backfill_commit",
+            content=body,
+            headers={
+                **_signed("POST", "/gh/v1/git/backfill_commit", body, run_token=_run_token(issue=None)),
+                "Content-Type": "application/json",
+            },
+        )
+    assert resp.status_code == 200, resp.text
+    assert _missing_object_oids(pool, tip) == []
 
 
 # ============================================================================

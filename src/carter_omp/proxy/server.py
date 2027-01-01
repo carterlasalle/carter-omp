@@ -1437,16 +1437,17 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     # proper subprocess.kill plumbing would have to live inside
     # `git_ops._run_git`; flagged for follow-up.
 
-    async def _run_git_op(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
+    async def _run_git_op(fn, *args, timeout: float | None = None, **kwargs):  # type: ignore[no-untyped-def]
+        budget = settings.github_proxy_git_timeout_seconds if timeout is None else timeout
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(fn, *args, **kwargs),
-                timeout=settings.github_proxy_git_timeout_seconds,
+                timeout=budget,
             )
         except TimeoutError as exc:
             log.warning(
                 "github-proxy: git op exceeded timeout",
-                extra={"op": fn.__name__, "timeout": settings.github_proxy_git_timeout_seconds},
+                extra={"op": fn.__name__, "timeout": budget},
             )
             raise HTTPException(504, f"git {fn.__name__} timed out") from exc
 
@@ -1526,6 +1527,7 @@ def create_proxy_app(settings: Settings) -> FastAPI:
                 token=remote.token,
                 remote_url=remote.url,
                 auth_url=remote.auth_url,
+                timeout=settings.github_proxy_git_backfill_timeout_seconds,
             )
         except GitCommandError as exc:
             return _git_error_response(exc)

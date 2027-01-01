@@ -330,7 +330,11 @@ def _record_decision_and_run(
 def _build_orchestrator(cfg: Settings) -> tuple[GitHubBackend, ProxyGitTransport]:
     base_url, key = _require_proxy_mode(cfg)
     github = GitHubProxyClient(base_url=base_url, hmac_key=key)
-    transport = ProxyGitTransport(base_url=base_url, hmac_key=key)
+    transport = ProxyGitTransport(
+        base_url=base_url,
+        hmac_key=key,
+        backfill_timeout=cfg.github_proxy_git_backfill_timeout_seconds + 30.0,
+    )
     return github, transport
 
 

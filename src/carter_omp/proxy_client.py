@@ -599,7 +599,7 @@ class ProxyGitTransport:
     bridge with a one-shot sync request per call.
     """
 
-    __slots__ = ("_base_url", "_key", "_transport", "_timeout", "_run_token")
+    __slots__ = ("_base_url", "_key", "_transport", "_timeout", "_backfill_timeout", "_run_token")
 
     def __init__(
         self,
@@ -608,21 +608,27 @@ class ProxyGitTransport:
         hmac_key: str | bytes,
         transport: httpx.BaseTransport | None = None,
         timeout: float | httpx.Timeout = 120.0,
+        backfill_timeout: float | httpx.Timeout = 1830.0,
         run_token: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._key = hmac_key.encode("utf-8") if isinstance(hmac_key, str) else hmac_key
         self._transport = transport
         self._timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout, connect=10.0)
+        self._backfill_timeout = (
+            backfill_timeout
+            if isinstance(backfill_timeout, httpx.Timeout)
+            else httpx.Timeout(backfill_timeout, connect=10.0)
+        )
         self._run_token = run_token
 
     _TRANSIENT_RETRY_DELAYS = (2.0, 5.0, 15.0)
 
-    def _client(self) -> httpx.Client:
+    def _client(self, timeout: httpx.Timeout | None = None) -> httpx.Client:
         return httpx.Client(
             base_url=self._base_url,
             transport=self._transport,
-            timeout=self._timeout,
+            timeout=timeout if timeout is not None else self._timeout,
         )
 
     # trace:v1 id=impl.transport-run-token work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
@@ -639,11 +645,18 @@ class ProxyGitTransport:
             hmac_key=self._key,
             transport=self._transport,
             timeout=self._timeout,
+            backfill_timeout=self._backfill_timeout,
             run_token=run_token,
         )
 
     # trace:exempt reason=internal-detail
-    def _post(self, path: str, body: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _post(
+        self,
+        path: str,
+        body: Mapping[str, Any],
+        *,
+        timeout: httpx.Timeout | None = None,
+    ) -> Mapping[str, Any]:
         body_bytes = json.dumps(body).encode("utf-8")
         last_exc: Exception | None = None
         for attempt, delay in enumerate((*self._TRANSIENT_RETRY_DELAYS, None)):
@@ -652,7 +665,7 @@ class ProxyGitTransport:
                 if self._run_token is not None:
                     headers[HEADER_RUN_TOKEN] = self._run_token
                 headers["Content-Type"] = "application/json"
-                with self._client() as client:
+                with self._client(timeout) as client:
                     resp = client.request("POST", path, content=body_bytes, headers=headers)
                 if resp.status_code >= 400:
                     raise _decode_error(resp)
@@ -691,7 +704,11 @@ class ProxyGitTransport:
 
     def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
         del pool_dir
-        self._post("/gh/v1/git/backfill_commit", {"repo": repo, "commit": commit})
+        self._post(
+            "/gh/v1/git/backfill_commit",
+            {"repo": repo, "commit": commit},
+            timeout=self._backfill_timeout,
+        )
 
     def fetch_pr_head(
         self,

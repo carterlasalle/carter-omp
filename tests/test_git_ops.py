@@ -342,21 +342,28 @@ def test_fetch_pr_head_fallback_requires_head_sha(tmp_path: Path, pr_fetch: tupl
 
 def test_backfill_tip_blobs_iterates_until_tree_complete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A missing tree hides its descendants from rev-list, so each pass can
-    expose another frontier; the backfill must keep fetching until empty."""
+    expose another frontier; the backfill must keep fetching until empty and
+    list the resolved commit OID on every pass."""
+    resolved = "a" * 40
     listings = iter(["?tree1\n?blob1\n", "?tree2\n", ""])
     fetches: list[object] = []
+    listed_revs: list[str] = []
 
     def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[0] == "rev-parse":
+            return subprocess.CompletedProcess(["git", *args], 0, f"{resolved}\n", "")
         if args[0] == "rev-list":
+            listed_revs.append(args[-1])
             return subprocess.CompletedProcess(["git", *args], 0, next(listings), "")
         fetches.append(kwargs.get("input"))
         return subprocess.CompletedProcess(["git", *args], 0, "", "")
 
     monkeypatch.setattr(git_ops, "_run_git", fake_run)
     result = git_ops._backfill_tip_blobs(
-        tmp_path, "abc123", "origin", token=None, auth_url=None, extra_env=None, safe_directory=None
+        tmp_path, "FETCH_HEAD", "origin", token=None, auth_url=None, extra_env=None, safe_directory=None
     )
     assert result is not None and result.returncode == 0
+    assert listed_revs == [resolved, resolved, resolved]
     assert fetches == ["tree1\nblob1\n", "tree2\n"]
 
 
@@ -365,6 +372,8 @@ def test_backfill_tip_blobs_fails_when_requested_object_not_delivered(
 ) -> None:
     def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         del kwargs
+        if args[0] == "rev-parse":
+            return subprocess.CompletedProcess(["git", *args], 0, f"{'a' * 40}\n", "")
         stdout = "?deadbeef\n" if args[0] == "rev-list" else ""
         return subprocess.CompletedProcess(["git", *args], 0, stdout, "")
 
@@ -373,6 +382,31 @@ def test_backfill_tip_blobs_fails_when_requested_object_not_delivered(
         git_ops._backfill_tip_blobs(
             tmp_path, "abc123", "origin", token=None, auth_url=None, extra_env=None, safe_directory=None
         )
+
+
+def test_backfill_tip_blobs_completes_beyond_64_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deep trees must not hit a fixed round cap (carter-omp#152)."""
+    rounds = 70
+    remaining = iter([f"?{i:040x}" for i in range(rounds)])
+    fetch_calls = 0
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal fetch_calls
+        del kwargs
+        if args[0] == "rev-parse":
+            return subprocess.CompletedProcess(["git", *args], 0, f"{'b' * 40}\n", "")
+        if args[0] == "rev-list":
+            oid = next(remaining, None)
+            return subprocess.CompletedProcess(["git", *args], 0, f"{oid}\n" if oid else "", "")
+        fetch_calls += 1
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(git_ops, "_run_git", fake_run)
+    result = git_ops._backfill_tip_blobs(
+        tmp_path, "HEAD", "origin", token=None, auth_url=None, extra_env=None, safe_directory=None
+    )
+    assert result is not None and result.returncode == 0
+    assert fetch_calls == rounds
 
 
 @pytest.mark.parametrize("bad_commit", ["HEAD", "main", "--upload-pack=evil", "a" * 39, "g" * 40, "a" * 41])

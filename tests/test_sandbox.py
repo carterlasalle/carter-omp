@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from carter_omp.git_ops import (
@@ -30,6 +31,7 @@ from carter_omp.git_ops import (
 from carter_omp.git_ops import (
     fetch_ref as git_fetch_ref,
 )
+from carter_omp.github_client import GitHubError
 from carter_omp.sandbox import (
     _DEFAULT_SANDBOX_SUBPROCESS_TIMEOUT,
     LocalGitTransport,
@@ -2045,6 +2047,169 @@ def test_ensure_workspace_repairs_existing_worktree_missing_head_tree(tmp_path: 
     )
 
     assert _missing_object_oids(repo_dir, "HEAD") == []
+
+
+def test_ensure_workspace_skips_backfill_for_legacy_transport(tmp_path: Path, upstream_repo: Path) -> None:
+    """Consumer transports written before `backfill_commit` existed must still
+    work: the optional repair is skipped instead of raising AttributeError."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=154,
+        title="legacy transport",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+
+    class _LegacyTransport:
+        def fetch_pool(self, *, repo: str, pool_dir: Path) -> None:
+            del repo, pool_dir
+
+    mgr.transport = _LegacyTransport()  # type: ignore[assignment]
+    resumed = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=154,
+        title="legacy transport",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    assert resumed.repo_dir == ws.repo_dir
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: GitHubError(504, "git backfill_commit timed out"),
+        lambda: httpx.ConnectTimeout("connect timeout"),
+    ],
+)
+def test_ensure_workspace_logs_proxy_backfill_failures(tmp_path: Path, upstream_repo: Path, exc_factory: Any) -> None:
+    """Proxy HTTP/timeout failures in backfill stay best-effort."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=155,
+        title="proxy backfill error",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+
+    class _FailingTransport(_RecordingTransport):
+        def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
+            del repo, pool_dir, commit
+            raise exc_factory()
+
+    mgr.transport = _FailingTransport()
+    resumed = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=155,
+        title="proxy backfill error",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    assert resumed.repo_dir == ws.repo_dir
+
+
+class _AdvancingMainTransport(LocalGitTransport):
+    """Advance ``refs/remotes/origin/main`` during the first backfill call.
+
+    Simulates a concurrent fetch updating the remote-tracking ref after
+    ``_backfill_pool_rev`` resolved the old tip.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(token=None)
+        self.advanced = False
+
+    def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
+        super().backfill_commit(repo=repo, pool_dir=pool_dir, commit=commit)
+        if not self.advanced:
+            _git(
+                ["-C", str(pool_dir), "fetch", "origin", "+refs/heads/race:refs/remotes/origin/main"],
+                cwd=pool_dir,
+            )
+            self.advanced = True
+
+
+def _push_race_branch(upstream: Path, tmp_path: Path) -> tuple[str, str]:
+    main_head = subprocess.run(
+        ["git", "-C", str(upstream), "rev-parse", "main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    contrib = tmp_path / "race-contrib"
+    _git(["clone", str(upstream), str(contrib)], cwd=tmp_path)
+    (contrib / "race.txt").write_text("raced tip\n", encoding="utf-8")
+    _git(["-C", str(contrib), "add", "race.txt"], cwd=tmp_path)
+    subprocess.run(
+        ["git", "-C", str(contrib), "commit", "-m", "race tip"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ
+        | {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        },
+    )
+    _git(["-C", str(contrib), "push", "origin", "HEAD:refs/heads/race"], cwd=tmp_path)
+    return main_head, str(contrib)
+
+
+def test_ensure_workspace_pins_backfilled_commit_when_origin_ref_advances(tmp_path: Path, upstream_repo: Path) -> None:
+    main_head, _ = _push_race_branch(upstream_repo, tmp_path)
+    mgr = SandboxManager(tmp_path / "workspaces", transport=_AdvancingMainTransport())
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=156,
+        title="ref race",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    head = subprocess.run(
+        ["git", "-C", str(ws.repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == main_head
+    assert not (ws.repo_dir / "race.txt").exists()
+
+
+def test_ensure_release_workspace_pins_backfilled_commit_when_origin_ref_advances(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    main_head, _ = _push_race_branch(upstream_repo, tmp_path)
+    mgr = SandboxManager(tmp_path / "workspaces", transport=_AdvancingMainTransport())
+    ws = mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        tag="v1.2.5",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    head = subprocess.run(
+        ["git", "-C", str(ws.repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == main_head
+    assert not (ws.repo_dir / "race.txt").exists()
 
 
 def test_ensure_workspace_backfills_existing_worktree_head_on_resume(tmp_path: Path, upstream_repo: Path) -> None:

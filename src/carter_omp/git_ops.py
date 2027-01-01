@@ -582,7 +582,21 @@ def fetch_prune(
     _check(last_proc, ["git", *args])
 
 
-_BACKFILL_MAX_ROUNDS = 64
+# trace:exempt reason=internal-detail
+def _resolve_commit_oid(
+    repo_dir: Path,
+    rev: str,
+    *,
+    safe_directory: Path | None,
+) -> str:
+    """Resolve ``rev`` to a full commit OID once, before any multi-round work."""
+    args = ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"]
+    proc = _run_git(args, cwd=repo_dir, token=None, safe_directory=safe_directory)
+    _check(proc, ["git", *args])
+    resolved = proc.stdout.strip()
+    if not resolved:
+        raise GitCommandError(["git", *args], 1, proc.stdout, proc.stderr)
+    return resolved
 
 
 # trace:exempt reason=internal-detail
@@ -630,6 +644,10 @@ def _backfill_tip_blobs(
     remote cannot deliver a requested object, or the backfill does not
     converge.
     """
+    # Resolve once: FETCH_HEAD is a symbolic file another concurrent fetch can
+    # overwrite between rounds; pinning the OID keeps every round and caller
+    # on the same commit whose tree is being materialized.
+    tip = _resolve_commit_oid(repo_dir, rev, safe_directory=safe_directory)
     # Same request git's own lazy fetch sends: explicit object ids (served
     # regardless of the filter), no negotiation, no ref updates.
     args = [
@@ -644,12 +662,12 @@ def _backfill_tip_blobs(
         remote,
     ]
     last: subprocess.CompletedProcess[str] | None = None
-    requested: set[str] = set()
-    for _ in range(_BACKFILL_MAX_ROUNDS):
-        missing = _missing_objects_for_rev(repo_dir, rev, safe_directory=safe_directory)
+    previous_requested: set[str] = set()
+    while True:
+        missing = _missing_objects_for_rev(repo_dir, tip, safe_directory=safe_directory)
         if not missing:
             return last
-        not_delivered = [oid for oid in missing if oid in requested]
+        not_delivered = [oid for oid in missing if oid in previous_requested]
         if not_delivered:
             raise GitCommandError(
                 ["git", *args],
@@ -658,7 +676,7 @@ def _backfill_tip_blobs(
                 f"partial-clone backfill for {rev} did not receive requested object(s): "
                 + ", ".join(not_delivered[:5]),
             )
-        requested.update(missing)
+        previous_requested = set(missing)
         proc = _run_git(
             args,
             cwd=repo_dir,
@@ -671,12 +689,6 @@ def _backfill_tip_blobs(
         if proc.returncode != 0:
             return proc
         last = proc
-    raise GitCommandError(
-        ["git", *args],
-        1,
-        "",
-        f"partial-clone backfill for {rev} did not complete after {_BACKFILL_MAX_ROUNDS} rounds",
-    )
 
 
 def fetch_ref(
@@ -688,16 +700,17 @@ def fetch_ref(
     auth_url: str | None = None,
     safe_directory: Path | None = None,
 ) -> None:
-    """Fetch ``<ref>`` from origin AND materialize the blobs of its tree.
+    """Fetch ``<ref>`` from origin AND materialize its tree's missing objects.
 
     Callers invoke this immediately before a ``git worktree add`` / checkout
-    that needs the working-tree contents, so those blobs MUST be present after
-    this returns. ``<repo_dir>`` is typically a ``--filter=blob:none`` partial
-    clone, so the ref fetch itself brings commits and trees only;
-    :func:`_backfill_tip_blobs` then fetches exactly the missing blobs of the
-    tip. (An earlier ``--refetch --no-filter`` did the same job by re-downloading
-    and re-indexing the ref's entire history on every call.) The on-disk
-    partial-clone config is untouched, so ``fetch_prune`` stays cheap.
+    that needs the working-tree contents, so every missing tree and blob object
+    reachable from the tip MUST be present after this returns. ``<repo_dir>`` is
+    typically a ``--filter=blob:none`` partial clone, so the ref fetch brings
+    commits and trees only; :func:`_backfill_tip_blobs` then materializes all
+    missing tree and blob objects reachable from the tip. (An earlier
+    ``--refetch --no-filter`` did the same job by re-downloading and re-indexing
+    the ref's entire history on every call.) The on-disk partial-clone config is
+    untouched, so ``fetch_prune`` stays cheap.
 
     Best-effort: a failure is logged and swallowed because the caller still
     attempts the checkout, and a stale-ref worktree add surfaces a more
@@ -783,9 +796,10 @@ def fetch_pr_head(
     """Fetch the PR head, falling back to a verified same-repo branch.
 
     Immediately followed by ``git worktree add --detach FETCH_HEAD`` for PR
-    review checkouts, so the head's tree blobs are backfilled the same way as
-    :func:`fetch_ref`; without them the worktree-add triggers a promisor lazy
-    fetch that fails under proxy-transport deployments (oh-my-pi#1818).
+    review checkouts, so every missing tree and blob object reachable from the
+    head is backfilled the same way as :func:`fetch_ref`; without them the
+    worktree-add triggers a promisor lazy fetch that fails under
+    proxy-transport deployments (oh-my-pi#1818).
 
     Raises ``GitCommandError`` when fetching, SHA verification, or backfill fails.
     """
