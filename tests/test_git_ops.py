@@ -338,3 +338,49 @@ def test_fetch_pr_head_fallback_requires_head_sha(tmp_path: Path, pr_fetch: tupl
     assert caught.value is original
     run.assert_called_once()
     backfill.assert_not_called()
+
+
+def test_backfill_tip_blobs_iterates_until_tree_complete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing tree hides its descendants from rev-list, so each pass can
+    expose another frontier; the backfill must keep fetching until empty."""
+    listings = iter(["?tree1\n?blob1\n", "?tree2\n", ""])
+    fetches: list[object] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[0] == "rev-list":
+            return subprocess.CompletedProcess(["git", *args], 0, next(listings), "")
+        fetches.append(kwargs.get("input"))
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(git_ops, "_run_git", fake_run)
+    result = git_ops._backfill_tip_blobs(
+        tmp_path, "abc123", "origin", token=None, auth_url=None, extra_env=None, safe_directory=None
+    )
+    assert result is not None and result.returncode == 0
+    assert fetches == ["tree1\nblob1\n", "tree2\n"]
+
+
+def test_backfill_tip_blobs_fails_when_requested_object_not_delivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        stdout = "?deadbeef\n" if args[0] == "rev-list" else ""
+        return subprocess.CompletedProcess(["git", *args], 0, stdout, "")
+
+    monkeypatch.setattr(git_ops, "_run_git", fake_run)
+    with pytest.raises(GitCommandError, match="did not receive requested object"):
+        git_ops._backfill_tip_blobs(
+            tmp_path, "abc123", "origin", token=None, auth_url=None, extra_env=None, safe_directory=None
+        )
+
+
+@pytest.mark.parametrize("bad_commit", ["HEAD", "main", "--upload-pack=evil", "a" * 39, "g" * 40, "a" * 41])
+def test_backfill_commit_rejects_non_oid(tmp_path: Path, bad_commit: str) -> None:
+    with pytest.raises(ValueError, match="invalid commit id"):
+        git_ops.backfill_commit(tmp_path, bad_commit, token=None)
+
+
+def test_validate_commit_oid_accepts_sha1_and_sha256() -> None:
+    assert git_ops.validate_commit_oid("a" * 40) == "a" * 40
+    assert git_ops.validate_commit_oid("b" * 64) == "b" * 64

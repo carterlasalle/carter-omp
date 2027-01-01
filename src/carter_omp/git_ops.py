@@ -582,6 +582,27 @@ def fetch_prune(
     _check(last_proc, ["git", *args])
 
 
+_BACKFILL_MAX_ROUNDS = 64
+
+
+# trace:exempt reason=internal-detail
+def _missing_objects_for_rev(
+    repo_dir: Path,
+    rev: str,
+    *,
+    safe_directory: Path | None,
+) -> list[str]:
+    """OIDs reachable from ``rev`` that are absent locally.
+
+    ``rev-list --missing=print -n1`` reports the missing frontier: blobs it
+    can see plus any missing trees, but it cannot descend into a missing tree,
+    so callers must re-list after fetching each frontier until none remain.
+    """
+    listing = ["rev-list", "--objects", "--missing=print", "--no-object-names", "-n1", rev]
+    walked = _check(_run_git(listing, cwd=repo_dir, token=None, safe_directory=safe_directory), ["git", *listing])
+    return [line[1:] for line in walked.stdout.splitlines() if line.startswith("?")]
+
+
 # trace:v1 id=impl.git-ops-backfill-tip-blobs work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def _backfill_tip_blobs(
     repo_dir: Path,
@@ -593,21 +614,22 @@ def _backfill_tip_blobs(
     extra_env: Mapping[str, str] | None,
     safe_directory: Path | None,
 ) -> subprocess.CompletedProcess[str] | None:
-    """Fetch the blobs of ``rev``'s tree that the blob:none pool lacks.
+    """Fetch every object of ``rev``'s tree that the blob:none pool lacks.
 
-    A checkout of ``rev`` then never needs a lazy promisor fetch, which in
-    proxy-transport deployments runs in the orchestrator without a PAT and
-    dies (oh-my-pi#1818). Only the tip tree is materialized, not ``rev``'s
-    history, so the transfer is the files changed since the pool last saw
-    them. Returns the fetch result, or ``None`` when nothing was missing.
+    A checkout, diff, or commit of ``rev`` then never needs a lazy promisor
+    fetch, which in proxy-transport deployments runs in the orchestrator
+    without a PAT and dies (oh-my-pi#1818). A single pass is not enough when
+    a tree is missing: the server only returns the requested frontier tree,
+    and its descendants stay absent until the next pass lists them
+    (carter-omp#151), so iterate until the tree is complete. Only the tip
+    tree is materialized, not ``rev``'s history, so the transfer is the files
+    changed since the pool last saw them. Returns the last fetch result, or
+    ``None`` when nothing was missing.
 
-    Raises ``GitCommandError`` if ``rev`` cannot be walked locally.
+    Raises ``GitCommandError`` if ``rev`` cannot be walked locally, the
+    remote cannot deliver a requested object, or the backfill does not
+    converge.
     """
-    listing = ["rev-list", "--objects", "--missing=print", "--no-object-names", "-n1", rev]
-    walked = _check(_run_git(listing, cwd=repo_dir, token=None, safe_directory=safe_directory), ["git", *listing])
-    missing = [line[1:] for line in walked.stdout.splitlines() if line.startswith("?")]
-    if not missing:
-        return None
     # Same request git's own lazy fetch sends: explicit object ids (served
     # regardless of the filter), no negotiation, no ref updates.
     args = [
@@ -621,14 +643,39 @@ def _backfill_tip_blobs(
         "--stdin",
         remote,
     ]
-    return _run_git(
-        args,
-        cwd=repo_dir,
-        token=token,
-        auth_url=auth_url,
-        extra_env=extra_env,
-        safe_directory=safe_directory,
-        input="\n".join(missing) + "\n",
+    last: subprocess.CompletedProcess[str] | None = None
+    requested: set[str] = set()
+    for _ in range(_BACKFILL_MAX_ROUNDS):
+        missing = _missing_objects_for_rev(repo_dir, rev, safe_directory=safe_directory)
+        if not missing:
+            return last
+        not_delivered = [oid for oid in missing if oid in requested]
+        if not_delivered:
+            raise GitCommandError(
+                ["git", *args],
+                1,
+                "",
+                f"partial-clone backfill for {rev} did not receive requested object(s): "
+                + ", ".join(not_delivered[:5]),
+            )
+        requested.update(missing)
+        proc = _run_git(
+            args,
+            cwd=repo_dir,
+            token=token,
+            auth_url=auth_url,
+            extra_env=extra_env,
+            safe_directory=safe_directory,
+            input="\n".join(missing) + "\n",
+        )
+        if proc.returncode != 0:
+            return proc
+        last = proc
+    raise GitCommandError(
+        ["git", *args],
+        1,
+        "",
+        f"partial-clone backfill for {rev} did not complete after {_BACKFILL_MAX_ROUNDS} rounds",
     )
 
 
@@ -691,6 +738,16 @@ def fetch_ref(
 
 
 _UNSAFE_REF_BODY_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+
+
+_COMMIT_OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+
+def validate_commit_oid(commit: str) -> str:
+    """Accept a full hex SHA-1/SHA-256 object id (no option/ref injection)."""
+    if not isinstance(commit, str) or not _COMMIT_OID_RE.fullmatch(commit):
+        raise ValueError("invalid commit id")
+    return commit
 
 
 def validate_fetch_ref(ref: str) -> str:
@@ -807,6 +864,46 @@ def fetch_pr_head(
     )
     if backfill is not None:
         _check(backfill, ["git", "fetch", "--stdin", remote])
+
+
+# trace:v1 id=impl.git-ops-backfill-commit work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def backfill_commit(
+    repo_dir: Path,
+    commit: str,
+    *,
+    token: str | None,
+    remote_url: str | None = None,
+    auth_url: str | None = None,
+    safe_directory: Path | None = None,
+) -> None:
+    """Materialize every tree/blob object of ``commit``'s tree in the pool.
+
+    The orchestrator prepares worktrees from a shared ``--filter=blob:none``
+    pool whose object store can lack HEAD tree objects; the sandbox has no
+    GitHub credentials, so later ``git diff --cached`` / ``git commit`` would
+    lazy-fetch from a promisor remote and fail (carter-omp#151). Requesting
+    the missing objects explicitly through this credential-bearing fetch
+    repairs the pool before the worktree is handed to the agent.
+
+    ``commit`` is a full hex object id from the orchestrator; only that shape
+    is accepted (no untrusted rev expression reaches git). Raises
+    ``GitCommandError`` when the commit is unknown locally or the remote
+    cannot supply every missing object.
+    """
+    validate_commit_oid(commit)
+    remote = remote_url or "origin"
+    extra_env = _explicit_remote_env(remote_url, cwd=repo_dir)
+    result = _backfill_tip_blobs(
+        repo_dir,
+        commit,
+        remote,
+        token=token,
+        auth_url=auth_url,
+        extra_env=extra_env,
+        safe_directory=safe_directory,
+    )
+    if result is not None:
+        _check(result, ["git", "fetch", "--stdin", remote])
 
 
 @dataclass(slots=True, frozen=True)
@@ -1123,6 +1220,7 @@ __all__ = [
     "GitCommandError",
     "HeadDriftError",
     "PushResult",
+    "backfill_commit",
     "clone",
     "fetch_pr_head",
     "fetch_prune",
@@ -1132,5 +1230,6 @@ __all__ = [
     "push_release",
     "redact_credentials",
     "rev_parse_head",
+    "validate_commit_oid",
     "validate_fetch_ref",
 ]

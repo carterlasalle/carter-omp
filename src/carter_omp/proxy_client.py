@@ -689,6 +689,10 @@ class ProxyGitTransport:
         del pool_dir
         self._post("/gh/v1/git/fetch_ref", {"repo": repo, "ref": ref})
 
+    def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
+        del pool_dir
+        self._post("/gh/v1/git/backfill_commit", {"repo": repo, "commit": commit})
+
     def fetch_pr_head(
         self,
         *,

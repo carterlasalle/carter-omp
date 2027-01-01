@@ -63,6 +63,9 @@ from carter_omp.git_ops import (
     redact_credentials,
 )
 from carter_omp.git_ops import (
+    backfill_commit as git_backfill_commit,
+)
+from carter_omp.git_ops import (
     clone as git_clone,
 )
 from carter_omp.git_ops import (
@@ -337,6 +340,11 @@ class GitTransport(Protocol):
         ...
 
     # trace:exempt reason=internal-detail
+    def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
+        """Materialize every tree/blob object reachable from ``commit`` locally."""
+        ...
+
+    # trace:exempt reason=internal-detail
     def fetch_pr_head(
         self,
         *,
@@ -409,6 +417,11 @@ class LocalGitTransport:
     def fetch_base_ref(self, *, repo: str, pool_dir: Path, ref: str) -> None:
         del repo
         git_fetch_ref(pool_dir, ref, token=self._token)
+
+    # trace:exempt reason=internal-detail
+    def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
+        del repo
+        git_backfill_commit(pool_dir, commit, token=self._token)
 
     # trace:exempt reason=internal-detail
     def fetch_pr_head(
@@ -1133,6 +1146,31 @@ class SandboxManager:
             return
         _safe_run(["git", "remote", "set-url", "origin", clone_url], cwd=repo_dir)
 
+    # trace:exempt reason=internal-detail
+    def _backfill_commit(self, *, repo: str, pool: Path, commit: str, context: str) -> None:
+        """Materialize a pool commit's tree so an agent worktree never lazy-fetches.
+
+        The sandbox has no GitHub credentials; a blob:none pool missing a HEAD
+        tree object breaks `git diff --cached`/`git commit` (carter-omp#151).
+        Best-effort: a failure is logged and the caller's own git operation
+        surfaces the real error.
+        """
+        try:
+            self.transport.backfill_commit(repo=repo, pool_dir=pool, commit=commit)
+        except (GitCommandError, ValueError) as exc:
+            log.warning(
+                "partial-clone object backfill failed",
+                extra={"repo": repo, "commit": commit[:12], "context": context, "err": str(exc)[:200]},
+            )
+
+    # trace:exempt reason=internal-detail
+    def _backfill_pool_rev(self, *, repo: str, pool: Path, rev: str, context: str) -> None:
+        probe = ["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"]
+        resolved = _safe_run(probe, cwd=pool)
+        if resolved.returncode != 0 or not resolved.stdout.strip():
+            return
+        self._backfill_commit(repo=repo, pool=pool, commit=resolved.stdout.strip(), context=context)
+
     # ---- per-issue workspace ----
     # trace:exempt reason=internal-detail
     def workspace_root(self, repo: str, number: int | str) -> Path:
@@ -1283,6 +1321,9 @@ class SandboxManager:
                         # start point; fail instead so the event retries.
                         raise GitCommandError(probe, check.returncode, check.stdout, check.stderr)
                     if check.returncode == 0:
+                        self._backfill_pool_rev(
+                            repo=repo, pool=pool, rev=f"refs/heads/{branch}", context="worktree-start"
+                        )
                         _worktree_add(
                             ["git", "worktree", "add", str(repo_dir), branch],
                             pool=pool,
@@ -1299,6 +1340,7 @@ class SandboxManager:
                                 raise GitCommandError(remote_probe, remote.returncode, remote.stdout, remote.stderr)
                             if remote.returncode == 0:
                                 start_point = f"origin/{existing_branch}"
+                        self._backfill_pool_rev(repo=repo, pool=pool, rev=start_point, context="worktree-start")
                         _worktree_add(
                             ["git", "worktree", "add", "-b", branch, str(repo_dir), start_point],
                             pool=pool,
@@ -1338,6 +1380,16 @@ class SandboxManager:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
+            if repo_exists:
+                head_probe = ["git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+                head = _safe_run(head_probe, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
+                if head.returncode == 0 and head.stdout.strip():
+                    self._backfill_commit(
+                        repo=repo,
+                        pool=pool,
+                        commit=head.stdout.strip(),
+                        context="worktree-head",
+                    )
             _share_git_metadata_with_slots(repo_dir, slot_uid)
             workspace = Workspace(
                 root=ws_root,
@@ -1451,6 +1503,12 @@ class SandboxManager:
                 refresh=False,
             )
             self.transport.fetch_pool(repo=repo, pool_dir=pool)
+            self._backfill_pool_rev(
+                repo=repo,
+                pool=pool,
+                rev=f"origin/{default_branch}",
+                context="release-worktree",
+            )
             ws_root = self.workspace_root(repo, "release")
             repo_dir = ws_root / "repo"
             session_dir = ws_root / f".omp-session-{tag}"

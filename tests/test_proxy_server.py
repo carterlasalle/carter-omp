@@ -1783,6 +1783,10 @@ async def test_git_push_rejects_origin_with_wrong_repo(proxy_settings: Settings,
         ("/gh/v1/git/fetch", b'{"repo":"octo/widget"}'),
         ("/gh/v1/git/fetch_ref", b'{"repo":"octo/widget","ref":"refs/heads/main"}'),
         ("/gh/v1/git/fetch_pr_head", b'{"repo":"octo/widget","pr_number":1}'),
+        (
+            "/gh/v1/git/backfill_commit",
+            b'{"repo":"octo/widget","commit":"' + b"a" * 40 + b'"}',
+        ),
     ],
 )
 async def test_git_fetch_endpoints_reject_attacker_origin(
@@ -2059,6 +2063,39 @@ async def test_git_fetch_ref_allows_slashy_branch_name(proxy_settings: Settings,
             content=body,
             headers={
                 **_signed("POST", "/gh/v1/git/fetch_ref", body, run_token=_run_token(issue=None)),
+                "Content-Type": "application/json",
+            },
+        )
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize("bad_commit", ["HEAD", "main", "--upload-pack=evil", "a" * 39, "g" * 40, "a" * 41])
+async def test_git_backfill_commit_rejects_invalid_oid(proxy_settings: Settings, bad_commit: str) -> None:
+    app = _build_app(proxy_settings)
+    body = json.dumps({"repo": "octo/widget", "commit": bad_commit}).encode()
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/git/backfill_commit",
+            content=body,
+            headers={
+                **_signed("POST", "/gh/v1/git/backfill_commit", body, run_token=_run_token(issue=None)),
+                "Content-Type": "application/json",
+            },
+        )
+    assert resp.status_code == 400, resp.text
+
+
+async def test_git_backfill_commit_accepts_existing_commit(proxy_settings: Settings, upstream_repo: Path) -> None:
+    pool = _stage_pool(proxy_settings, upstream_repo)
+    head = _git(["-C", str(pool), "rev-parse", "origin/main"], pool).stdout.strip()
+    app = _build_app(proxy_settings)
+    body = json.dumps({"repo": "octo/widget", "commit": head}).encode()
+    async with await _async_client(app) as client:
+        resp = await client.post(
+            "/gh/v1/git/backfill_commit",
+            content=body,
+            headers={
+                **_signed("POST", "/gh/v1/git/backfill_commit", body, run_token=_run_token(issue=None)),
                 "Content-Type": "application/json",
             },
         )

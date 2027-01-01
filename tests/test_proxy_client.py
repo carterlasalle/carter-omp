@@ -774,6 +774,23 @@ def test_proxy_git_transport_fetch_pr_head_body() -> None:
     ]
 
 
+def test_proxy_git_transport_backfill_commit_body() -> None:
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/gh/v1/git/backfill_commit"
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"pool_dir": "/unused"})
+
+    transport = ProxyGitTransport(
+        base_url="http://proxy.test",
+        hmac_key=_HMAC,
+        transport=httpx.MockTransport(handler),
+    )
+    transport.backfill_commit(repo="octo/widget", pool_dir=Path("/unused"), commit="a" * 40)
+    assert captured == [{"repo": "octo/widget", "commit": "a" * 40}]
+
+
 def test_proxy_git_transport_push_slot_uid_body() -> None:
     captured: list[dict[str, object]] = []
 
