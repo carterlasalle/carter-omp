@@ -425,3 +425,21 @@ tenth is `c4d3204` itself, recorded below.
   `crash_count` / `resume_on_start` in `db.py`, and the `gh_push_branch`
   `base` schema/prompt are all present. No new diff; nothing to port. Fixes
   carter-omp#131.
+
+- `499a2c4922026135c2373215accf73350a7e86f3` (2027-01-02; this watch notice,
+  carter-omp#144) — reviewed the ten listed `python/robomp` commits
+  (`b886e84355` through `499a2c4922`): every one is already on `main` via the
+  carter-omp#112 (`896baa81f87`), carter-omp#115 (`01e750fea6`), and
+  carter-omp#137 / #142 (`80c3d4cb8ce` / `e4861b43668`) ports — the SQLite
+  offload commits `daff5fb1eef` / `f308d476cd0` / `499a2c49220`, bounded
+  interrupted-delivery recovery (`c516564b3e`), paused-pool status-contract
+  tests (`b16ab958a5` / `e032f954c9`), single-addon natives triple
+  (`25a1c0e12e`), shared chrome harness + `--chrome` flag (`6e91ece936` /
+  `b1a3ae0b07`), and `gh_push_branch` base override (`b886e84355`). Verified
+  against `main`: the stale-snapshot predicate in `src/carter_omp/db.py`,
+  `asyncio.to_thread` offloads in `src/carter_omp/server.py` /
+  `src/carter_omp/issue_index.py`, `crash_count` / `resume_on_start` in
+  `db.py` + `queue.py`, `tests/paused_pool.py`, `target_triple()` in
+  `natives_cache.py`, `web/scripts/chrome-harness.ts` / `--chrome` in
+  `verify-live.ts`, and the `gh_push_branch` `base` schema/prompt are all
+  present. No new diff; nothing to port. Fixes carter-omp#144.
