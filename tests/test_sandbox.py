@@ -12,11 +12,15 @@ import threading
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from carter_omp.git_ops import (
     GitCommandError,
     PushResult,
+)
+from carter_omp.git_ops import (
+    backfill_commit as git_backfill_commit,
 )
 from carter_omp.git_ops import (
     fetch_pr_head as git_fetch_pr_head,
@@ -27,8 +31,10 @@ from carter_omp.git_ops import (
 from carter_omp.git_ops import (
     fetch_ref as git_fetch_ref,
 )
+from carter_omp.github_client import GitHubError
 from carter_omp.sandbox import (
     _DEFAULT_SANDBOX_SUBPROCESS_TIMEOUT,
+    LocalGitTransport,
     SandboxManager,
     Workspace,
     _chown_workspace,
@@ -70,6 +76,9 @@ class _RecordingTransport:
 
     def fetch_base_ref(self, *, repo: str, pool_dir: Path, ref: str) -> None:
         self.calls.append(("fetch_base_ref", {"repo": repo, "pool_dir": pool_dir, "ref": ref}))
+
+    def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
+        self.calls.append(("backfill_commit", {"repo": repo, "pool_dir": pool_dir, "commit": commit}))
 
     def fetch_pr_head(
         self,
@@ -1817,7 +1826,7 @@ def test_fetch_ref_backfills_missing_blobs_into_partial_clone(tmp_path: Path) ->
     assert "partialclonefilter = blob:none" in cfg_before
     assert "promisor = true" in cfg_before
 
-    # The fix: fetch_ref backfills the tip tree's blobs in a single call…
+    # The fix: fetch_ref backfills the tip tree's missing objects…
     git_fetch_ref(pool, "main", token=None)
 
     missing_after = _missing_object_oids(pool, "origin/main")
@@ -1887,6 +1896,358 @@ def test_fetch_pr_head_backfills_missing_blobs_into_partial_clone(tmp_path: Path
         env=os.environ | {"GIT_TERMINAL_PROMPT": "0"},
     )
     assert (ws_dir / "pr.txt").read_text(encoding="utf-8") == "pr blob payload\n"
+
+
+def _pool_with_tree_deferred_tip(tmp_path: Path) -> tuple[Path, Path, str]:
+    """Partial-clone pool whose ``origin/main`` tip was fetched with ``tree:0``.
+
+    Mirrors the corrupted/partial pool state behind carter-omp#151: the commit
+    and ref are present, but the tip's tree objects (and their blobs) are
+    missing locally.
+    """
+    upstream = _partial_clone_upstream(tmp_path)
+    pool = tmp_path / "pool"
+    _git(
+        ["clone", "--filter=blob:none", "--no-tags", "--branch", "main", f"file://{upstream}", str(pool)],
+        cwd=tmp_path,
+    )
+    contrib = Path(tempfile.mkdtemp(dir=tmp_path, prefix="nested-tip-"))
+    _git(["clone", f"file://{upstream}", str(contrib)], cwd=tmp_path)
+    (contrib / "pkg" / "deep").mkdir(parents=True)
+    (contrib / "pkg" / "deep" / "leaf.txt").write_text("leaf\n", encoding="utf-8")
+    (contrib / "pkg" / "README.md").write_text("pkg\n", encoding="utf-8")
+    _git(["-C", str(contrib), "add", "."], cwd=tmp_path)
+    subprocess.run(
+        ["git", "-C", str(contrib), "commit", "-m", "nested tip"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ
+        | {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        },
+    )
+    tip = subprocess.run(
+        ["git", "-C", str(contrib), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    _git(["-C", str(contrib), "push", "origin", "main"], cwd=tmp_path)
+    _git(
+        [
+            "-C",
+            str(pool),
+            "fetch",
+            "--no-tags",
+            "--filter=tree:0",
+            f"file://{upstream}",
+            f"{tip}:refs/remotes/origin/main",
+        ],
+        cwd=tmp_path,
+    )
+    return upstream, pool, tip
+
+
+def test_fetch_ref_recursively_backfills_missing_trees_into_partial_clone(tmp_path: Path) -> None:
+    """carter-omp#151: a missing tree hides its descendants from one
+    ``rev-list --missing=print`` pass, so backfill must loop until the whole
+    tip tree (trees + blobs) is local. An offline checkout proves no promisor
+    lazy fetch remains."""
+    _, pool, tip = _pool_with_tree_deferred_tip(tmp_path)
+    assert _missing_object_oids(pool, "origin/main"), "precondition: tree:0 fetch must defer tip trees"
+
+    git_fetch_ref(pool, "main", token=None)
+
+    assert _missing_object_oids(pool, tip) == []
+    _git(["-C", str(pool), "remote", "set-url", "origin", "https://example.invalid/missing.git"], cwd=tmp_path)
+    ws_dir = tmp_path / "ws-tree-backfill"
+    subprocess.run(
+        ["git", "-C", str(pool), "worktree", "add", "-b", "verify-tree-backfill", str(ws_dir), tip],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ | {"GIT_TERMINAL_PROMPT": "0"},
+    )
+    assert (ws_dir / "pkg" / "deep" / "leaf.txt").read_text(encoding="utf-8") == "leaf\n"
+
+
+def test_backfill_commit_materializes_missing_head_tree(tmp_path: Path) -> None:
+    _, pool, tip = _pool_with_tree_deferred_tip(tmp_path)
+    assert _missing_object_oids(pool, tip)
+
+    git_backfill_commit(pool, tip, token=None)
+
+    assert _missing_object_oids(pool, tip) == []
+
+
+@pytest.mark.parametrize("bad_commit", ["HEAD", "main", "--upload-pack=evil", "a" * 39, "g" * 40, "a" * 41])
+def test_backfill_commit_rejects_non_oid(tmp_path: Path, bad_commit: str) -> None:
+    with pytest.raises(ValueError, match="invalid commit id"):
+        git_backfill_commit(tmp_path, bad_commit, token=None)
+
+
+def test_ensure_workspace_backfills_missing_trees_before_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With lazy promisor fetching disabled (the sandbox has no credentials),
+    a pool whose start tip lacks tree objects must be repaired before
+    ``git worktree add`` runs."""
+    upstream, pool, _ = _pool_with_tree_deferred_tip(tmp_path)
+    mgr = SandboxManager(tmp_path / "workspaces", transport=LocalGitTransport(token=None))
+    staged_pool = mgr.pool_path("octo/widget")
+    staged_pool.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(pool), str(staged_pool))
+    monkeypatch.setenv("GIT_NO_LAZY_FETCH", "1")
+
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=151,
+        title="missing head trees",
+        clone_url=f"file://{upstream}",
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+
+    assert (ws.repo_dir / "pkg" / "deep" / "leaf.txt").read_text(encoding="utf-8") == "leaf\n"
+    assert _missing_object_oids(ws.repo_dir, "HEAD") == []
+
+
+def test_ensure_workspace_repairs_existing_worktree_missing_head_tree(tmp_path: Path) -> None:
+    """A resumed worktree whose HEAD references a missing subtree is repaired
+    through the transport before the agent runs (carter-omp#151)."""
+    upstream, pool, tip = _pool_with_tree_deferred_tip(tmp_path)
+    mgr = SandboxManager(tmp_path / "workspaces", transport=LocalGitTransport(token=None))
+    staged_pool = mgr.pool_path("octo/widget")
+    staged_pool.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(pool), str(staged_pool))
+    ws_root = mgr.workspace_root("octo/widget", 153)
+    repo_dir = ws_root / "repo"
+    repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    branch = "carter-omp/abc12345/missing-head-tree"
+    _git(
+        ["-C", str(staged_pool), "worktree", "add", "--no-checkout", "-b", branch, str(repo_dir), tip],
+        cwd=tmp_path,
+    )
+    assert _missing_object_oids(repo_dir, "HEAD"), "precondition: worktree HEAD tree must be missing"
+
+    mgr.ensure_workspace(
+        repo="octo/widget",
+        number=153,
+        title="resume missing head tree",
+        clone_url=f"file://{upstream}",
+        default_branch="main",
+        existing_branch=branch,
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+
+    assert _missing_object_oids(repo_dir, "HEAD") == []
+
+
+def test_ensure_workspace_skips_backfill_for_legacy_transport(tmp_path: Path, upstream_repo: Path) -> None:
+    """Consumer transports written before `backfill_commit` existed must still
+    work: the optional repair is skipped instead of raising AttributeError."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=154,
+        title="legacy transport",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+
+    class _LegacyTransport:
+        def fetch_pool(self, *, repo: str, pool_dir: Path) -> None:
+            del repo, pool_dir
+
+    mgr.transport = _LegacyTransport()  # type: ignore[assignment]
+    resumed = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=154,
+        title="legacy transport",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    assert resumed.repo_dir == ws.repo_dir
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: GitHubError(504, "git backfill_commit timed out"),
+        lambda: httpx.ConnectTimeout("connect timeout"),
+    ],
+)
+def test_ensure_workspace_logs_proxy_backfill_failures(tmp_path: Path, upstream_repo: Path, exc_factory: Any) -> None:
+    """Proxy HTTP/timeout failures in backfill stay best-effort."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=155,
+        title="proxy backfill error",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+
+    class _FailingTransport(_RecordingTransport):
+        def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
+            del repo, pool_dir, commit
+            raise exc_factory()
+
+    mgr.transport = _FailingTransport()
+    resumed = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=155,
+        title="proxy backfill error",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    assert resumed.repo_dir == ws.repo_dir
+
+
+class _AdvancingMainTransport(LocalGitTransport):
+    """Advance ``refs/remotes/origin/main`` during the first backfill call.
+
+    Simulates a concurrent fetch updating the remote-tracking ref after
+    ``_backfill_pool_rev`` resolved the old tip.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(token=None)
+        self.advanced = False
+
+    def backfill_commit(self, *, repo: str, pool_dir: Path, commit: str) -> None:
+        super().backfill_commit(repo=repo, pool_dir=pool_dir, commit=commit)
+        if not self.advanced:
+            _git(
+                ["-C", str(pool_dir), "fetch", "origin", "+refs/heads/race:refs/remotes/origin/main"],
+                cwd=pool_dir,
+            )
+            self.advanced = True
+
+
+def _push_race_branch(upstream: Path, tmp_path: Path) -> tuple[str, str]:
+    main_head = subprocess.run(
+        ["git", "-C", str(upstream), "rev-parse", "main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    contrib = tmp_path / "race-contrib"
+    _git(["clone", str(upstream), str(contrib)], cwd=tmp_path)
+    (contrib / "race.txt").write_text("raced tip\n", encoding="utf-8")
+    _git(["-C", str(contrib), "add", "race.txt"], cwd=tmp_path)
+    subprocess.run(
+        ["git", "-C", str(contrib), "commit", "-m", "race tip"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ
+        | {
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        },
+    )
+    _git(["-C", str(contrib), "push", "origin", "HEAD:refs/heads/race"], cwd=tmp_path)
+    return main_head, str(contrib)
+
+
+def test_ensure_workspace_pins_backfilled_commit_when_origin_ref_advances(tmp_path: Path, upstream_repo: Path) -> None:
+    main_head, _ = _push_race_branch(upstream_repo, tmp_path)
+    mgr = SandboxManager(tmp_path / "workspaces", transport=_AdvancingMainTransport())
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=156,
+        title="ref race",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    head = subprocess.run(
+        ["git", "-C", str(ws.repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == main_head
+    assert not (ws.repo_dir / "race.txt").exists()
+
+
+def test_ensure_release_workspace_pins_backfilled_commit_when_origin_ref_advances(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    main_head, _ = _push_race_branch(upstream_repo, tmp_path)
+    mgr = SandboxManager(tmp_path / "workspaces", transport=_AdvancingMainTransport())
+    ws = mgr.ensure_release_workspace(
+        repo="octo/widget",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        tag="v1.2.5",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    head = subprocess.run(
+        ["git", "-C", str(ws.repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == main_head
+    assert not (ws.repo_dir / "race.txt").exists()
+
+
+def test_ensure_workspace_backfills_existing_worktree_head_on_resume(tmp_path: Path, upstream_repo: Path) -> None:
+    """Resumed worktrees are repaired too: the existing checkout's HEAD sha is
+    sent to the credential-bearing transport before the agent starts."""
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = mgr.ensure_workspace(
+        repo="octo/widget",
+        number=152,
+        title="resume backfill",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+    head = subprocess.run(
+        ["git", "-C", str(ws.repo_dir), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    recording = _RecordingTransport()
+    mgr.transport = recording
+    mgr.ensure_workspace(
+        repo="octo/widget",
+        number=152,
+        title="resume backfill",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="carter_omp-bot",
+        author_email="carter_omp-bot@example.invalid",
+    )
+
+    assert (
+        "backfill_commit",
+        {"repo": "octo/widget", "pool_dir": mgr.pool_path("octo/widget"), "commit": head},
+    ) in recording.calls
 
 
 # ---------------------------------------------------------------------------

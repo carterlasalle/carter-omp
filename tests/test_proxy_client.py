@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -772,6 +773,39 @@ def test_proxy_git_transport_fetch_pr_head_body() -> None:
         {"repo": "octo/widget", "pr_number": 7, "head_ref": "feature/x", "head_sha": "abc123", "same_repo": True},
         {"repo": "octo/widget", "pr_number": 7, "head_ref": None, "head_sha": None, "same_repo": False},
     ]
+
+
+def test_proxy_git_transport_backfill_commit_body() -> None:
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/gh/v1/git/backfill_commit"
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"pool_dir": "/unused"})
+
+    transport = ProxyGitTransport(
+        base_url="http://proxy.test",
+        hmac_key=_HMAC,
+        transport=httpx.MockTransport(handler),
+    )
+    transport.backfill_commit(repo="octo/widget", pool_dir=Path("/unused"), commit="a" * 40)
+    assert captured == [{"repo": "octo/widget", "commit": "a" * 40}]
+
+
+def test_proxy_git_transport_backfill_commit_uses_dedicated_timeout() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/gh/v1/git/backfill_commit"
+        time.sleep(0.15)
+        return httpx.Response(200, json={"pool_dir": "/unused"})
+
+    transport = ProxyGitTransport(
+        base_url="http://proxy.test",
+        hmac_key=_HMAC,
+        transport=httpx.MockTransport(handler),
+        timeout=0.05,
+        backfill_timeout=1.0,
+    )
+    transport.backfill_commit(repo="octo/widget", pool_dir=Path("/unused"), commit="a" * 40)
 
 
 def test_proxy_git_transport_push_slot_uid_body() -> None:

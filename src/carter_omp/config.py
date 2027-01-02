@@ -230,6 +230,11 @@ class Settings(BaseSettings):
     # Hard wall-clock budget (seconds) for a single git subprocess invoked
     # by github-proxy. Bounds how long a hung git can pin a request handler.
     github_proxy_git_timeout_seconds: float = Field(60.0, alias="CARTER_OMP_GH_PROXY_GIT_TIMEOUT_SECONDS")
+    # Dedicated wall-clock budget (seconds) for a backfill request, which may
+    # fetch several missing-tree frontiers in separate git subprocesses.
+    github_proxy_git_backfill_timeout_seconds: float = Field(
+        1800.0, alias="CARTER_OMP_GH_PROXY_GIT_BACKFILL_TIMEOUT_SECONDS"
+    )
 
     # Model selection
     # Where the bot files friction reports it hits in the harness itself
@@ -806,6 +811,9 @@ class _ProxyEnvLoader(BaseSettings):
     log_dir: Path = Field(Path("./data/logs"), alias="CARTER_OMP_LOG_DIR")
     github_proxy_max_body_bytes: int = Field(1 << 20, alias="CARTER_OMP_GH_PROXY_MAX_BODY_BYTES")
     github_proxy_git_timeout_seconds: float = Field(60.0, alias="CARTER_OMP_GH_PROXY_GIT_TIMEOUT_SECONDS")
+    github_proxy_git_backfill_timeout_seconds: float = Field(
+        1800.0, alias="CARTER_OMP_GH_PROXY_GIT_BACKFILL_TIMEOUT_SECONDS"
+    )
 
     # trace:v1 id=impl.config-reject-blank work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
     @field_validator("github_proxy_hmac_key", mode="before")
@@ -869,4 +877,5 @@ def load_proxy_settings() -> Settings:
         log_dir=loader.log_dir,
         github_proxy_max_body_bytes=loader.github_proxy_max_body_bytes,
         github_proxy_git_timeout_seconds=loader.github_proxy_git_timeout_seconds,
+        github_proxy_git_backfill_timeout_seconds=loader.github_proxy_git_backfill_timeout_seconds,
     )

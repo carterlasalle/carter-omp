@@ -32,7 +32,11 @@ from carter_omp.git_ops import (
     GitCommandError,
     HeadDriftError,
     is_workflow_permission_error,
+    validate_commit_oid,
     validate_fetch_ref,
+)
+from carter_omp.git_ops import (
+    backfill_commit as git_backfill_commit,
 )
 from carter_omp.git_ops import (
     clone as git_clone,
@@ -136,6 +140,15 @@ def _require_fetch_ref(value: Any) -> str:
         return validate_fetch_ref(ref)
     except ValueError as exc:
         raise HTTPException(400, "invalid ref") from exc
+
+
+def _require_commit_oid(value: Any) -> str:
+    """Validate a full hex commit id for `/gh/v1/git/backfill_commit`."""
+    commit = _require_str(value, "commit")
+    try:
+        return validate_commit_oid(commit)
+    except ValueError as exc:
+        raise HTTPException(400, "invalid commit") from exc
 
 
 def _require_branch(value: Any) -> str:
@@ -1424,16 +1437,17 @@ def create_proxy_app(settings: Settings) -> FastAPI:
     # proper subprocess.kill plumbing would have to live inside
     # `git_ops._run_git`; flagged for follow-up.
 
-    async def _run_git_op(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
+    async def _run_git_op(fn, *args, timeout: float | None = None, **kwargs):  # type: ignore[no-untyped-def]
+        budget = settings.github_proxy_git_timeout_seconds if timeout is None else timeout
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(fn, *args, **kwargs),
-                timeout=settings.github_proxy_git_timeout_seconds,
+                timeout=budget,
             )
         except TimeoutError as exc:
             log.warning(
                 "github-proxy: git op exceeded timeout",
-                extra={"op": fn.__name__, "timeout": settings.github_proxy_git_timeout_seconds},
+                extra={"op": fn.__name__, "timeout": budget},
             )
             raise HTTPException(504, f"git {fn.__name__} timed out") from exc
 
@@ -1495,6 +1509,28 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             remote_url=remote.url,
             auth_url=remote.auth_url,
         )
+        return JSONResponse({"pool_dir": str(target)})
+
+    @app.post("/gh/v1/git/backfill_commit")
+    async def git_backfill_commit_endpoint(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        _enforce_repo_scope(request.app.state.settings, _require_str(data.get("repo"), "repo"))
+        repo = _require_str(data.get("repo"), "repo")
+        commit = _require_commit_oid(data.get("commit"))
+        target = _pool_dir(settings, repo)
+        remote = await asyncio.to_thread(_origin_remote_auth, target, repo, _resolve_git_token(settings, repo))
+        try:
+            await _run_git_op(
+                git_backfill_commit,
+                target,
+                commit,
+                token=remote.token,
+                remote_url=remote.url,
+                auth_url=remote.auth_url,
+                timeout=settings.github_proxy_git_backfill_timeout_seconds,
+            )
+        except GitCommandError as exc:
+            return _git_error_response(exc)
         return JSONResponse({"pool_dir": str(target)})
 
     @app.post("/gh/v1/git/fetch_pr_head")
