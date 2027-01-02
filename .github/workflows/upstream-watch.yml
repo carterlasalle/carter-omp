@@ -13,84 +13,90 @@ jobs:
   check:
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `paths` is what gets watched; `required` must exist upstream or the
+          # job fails, so a moved or deleted upstream cannot go quietly green.
+          - name: robomp
+            repo: stencil-hq/roboomp
+            paths: "."
+            required: "src/robomp tests web"
+          - name: omp-rpc
+            repo: can1357/oh-my-pi
+            paths: sdk/python/omp-rpc
+            required: sdk/python/omp-rpc/src/omp_rpc
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Find new upstream commits
-        id: upstream
+      - name: Open a tracking issue for unreviewed upstream commits
         env:
           GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.name }}
+          REPO: ${{ matrix.repo }}
+          PATHS: ${{ matrix.paths }}
+          REQUIRED: ${{ matrix.required }}
         run: |
           set -euo pipefail
-          UPSTREAM="can1357/oh-my-pi"
-          KNOWN_FILE="docs/upstream.md"
-          KNOWN=$(grep -oE 'Upstream commit used for extraction: `[0-9a-f]{40}`' "$KNOWN_FILE" | grep -oE '[0-9a-f]{40}' | head -1)
-          if [ -z "$KNOWN" ]; then
-            echo "$KNOWN_FILE has no 'Upstream commit used for extraction' line; cannot diff" >&2
+          BASE=$(sed -nE "s/^- ${NAME} reviewed through: \`([0-9a-f]{40})\`.*/\1/p" docs/upstream.md)
+          if [[ ! "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::docs/upstream.md needs exactly one '${NAME} reviewed through' line"
             exit 1
           fi
-          # Every hash already recorded in the file counts as seen.
-          SEEN="$KNOWN $(grep -oE '\b[0-9a-f]{40}\b' "$KNOWN_FILE" | sort -u | tr '\n' ' ')"
-          # Per-path commit lists instead of one giant `compare`: a compare
-          # spanning weeks of a monorepo returns no file list (and the old
-          # version swallowed that with `|| true`, so the watch went green and
-          # did nothing). Path-scoped commits are bounded and reliable.
-          RECENT="$(gh api "repos/$UPSTREAM/commits?path=python/robomp&sha=main&per_page=30" --jq '.[] | "\(.sha) \(.commit.message | split("\n")[0])"')"
-          RECENT_IPC="$(gh api "repos/$UPSTREAM/commits?path=python/omp-rpc&sha=main&per_page=30" --jq '.[] | "\(.sha) \(.commit.message | split("\n")[0])"')"
-          NEW=""
-          while read -r sha subject; do
-            [ -n "$sha" ] || continue
-            if ! echo "$SEEN" | grep -qw "$sha"; then
-              NEW="${NEW}${sha} ${subject}"$'\n'
+
+          # A local blobless clone gives the exact BASE..HEAD range. The commits
+          # API cannot: it has no "since this commit" filter and pages silently.
+          CLONE="$RUNNER_TEMP/upstream"
+          git clone --quiet --filter=blob:none --no-checkout "https://github.com/$REPO.git" "$CLONE"
+          for path in $REQUIRED; do
+            if ! git -C "$CLONE" cat-file -e "origin/HEAD:$path"; then
+              echo "::error::$REPO no longer has $path; point upstream-watch at its new home"
+              exit 1
             fi
-          done <<< "$(printf '%s\n%s\n' "$RECENT" "$RECENT_IPC")"
-          NEW="$(printf '%s' "$NEW" | head -10)"
-          if [ -z "$NEW" ]; then
-            echo "new=false" >> "$GITHUB_OUTPUT"
-            echo "no new upstream commits since $KNOWN"
+          done
+          if ! git -C "$CLONE" merge-base --is-ancestor "$BASE" origin/HEAD; then
+            echo "::error::$BASE is not in $REPO history (moved or rewritten); fix the baseline"
+            exit 1
+          fi
+
+          git -C "$CLONE" log --format='%H %s' "$BASE..origin/HEAD" -- $PATHS > commits.txt
+          TOTAL=$(wc -l < commits.txt | tr -d ' ')
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "no new $REPO commits since $BASE"
             exit 0
           fi
-          HEAD_SHA="$(printf '%s' "$NEW" | head -1 | cut -d' ' -f1)"
-          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
-          echo "known=$KNOWN" >> "$GITHUB_OUTPUT"
-          # Files each new commit touched under the vendored paths (bounded).
-          CHANGED="$(for sha in $(printf '%s' "$NEW" | cut -d' ' -f1); do
-              gh api "repos/$UPSTREAM/commits/$sha" \
-                --jq '.files[]?.filename | select(startswith("python/robomp") or startswith("python/omp-rpc"))'
-            done | sort -u)"
-          LOG="$NEW"$'\n\n'"Files changed since extraction:"$'\n'"$CHANGED"
+          HEAD_SHA=$(sed -n '1s/ .*//p' commits.txt)
+
+          # One issue per upstream HEAD. Closed ones count, so a dismissed
+          # notice is not reopened every day.
+          EXISTING=$(gh issue list --state all --search "$HEAD_SHA in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            echo "issue #$EXISTING already tracks $HEAD_SHA"
+            exit 0
+          fi
+
+          git -C "$CLONE" diff --name-only --no-renames "$BASE" "$HEAD_SHA" -- $PATHS > files.txt
+          # Upstream text is untrusted: it only ever reaches gh through a file,
+          # fenced so that it cannot mention people or link our issues.
           {
-            echo "new=true"
-            echo "log<<EOF"
-            echo "$LOG"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Open tracking issue
-        if: steps.upstream.outputs.new == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          HEAD_SHA="${{ steps.upstream.outputs.head }}"
-          # Skip if an open issue already tracks this exact HEAD.
-          if gh issue list --search "upstream $HEAD_SHA in:title" --state open --json number --jq '.[0].number' | grep -qE '^[0-9]+$'; then
-            echo "tracking issue already open for $HEAD_SHA"
-            exit 0
-          fi
-          gh issue create \
-            --title "Upstream robomp changed ($HEAD_SHA)" \
-            --label "upstream-watch" \
-            --body "oh-my-pi \`python/robomp\` (and/or \`python/omp-rpc\`) has new commits since our extraction point.
-
-          Extraction point: see \`docs/upstream.md\`.
-          Upstream HEAD touching \`python/robomp\`: \`$HEAD_SHA\`
-
-          Recent commits:
-          ${{ steps.upstream.outputs.log }}
-
-          Compare: https://github.com/can1357/oh-my-pi/compare/\${{ steps.upstream.outputs.known }}...\${{ steps.upstream.outputs.head }}
-
-          To triage: review the diff for behavior/security impact on our explicit-trigger contract. To port: \`@carter-omp cherry-pick the <sha> changes into carter_omp per docs/upstream.md\`, then record the hash under \"Later upstream commits\" in \`docs/upstream.md\`."
+            echo "\`$REPO\` has $TOTAL commit(s) not yet reviewed here."
+            echo
+            echo "Reviewed through: \`$BASE\`"
+            echo "Upstream HEAD: \`$HEAD_SHA\`"
+            echo "Compare: https://github.com/$REPO/compare/$BASE...$HEAD_SHA"
+            echo
+            echo "Commits, newest first (up to 100 shown):"
+            echo '~~~~text'
+            sed -n '1,100p' commits.txt
+            echo '~~~~'
+            echo "Files changed (up to 100 shown):"
+            echo '~~~~text'
+            sed -n '1,100p' files.txt
+            echo '~~~~'
+            echo "To triage, follow \"Upstream watch\" in \`docs/upstream.md\`: review the whole range, port or record each commit, then advance the \`${NAME} reviewed through\` line."
+          } > body.md
+          gh issue create --title "Upstream $NAME changed ($HEAD_SHA)" \
+            --label upstream-watch --body-file body.md
