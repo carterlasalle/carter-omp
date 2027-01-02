@@ -38,7 +38,7 @@ from omp_rpc import (
     ToolExecutionStartEvent,
 )
 
-from carter_omp import host_tools, org_tools, persona, pragmas
+from carter_omp import host_tools, org_tools, persona, pragmas, upstream_watch
 from carter_omp.cancellation import register_cancel_hook, unregister_cancel_hook
 from carter_omp.capabilities import OMP_BUILTIN_TOOLS, capabilities_for
 from carter_omp.config import Settings
@@ -364,6 +364,16 @@ def _org_tool_launch(settings: Settings, repo_full_name: str) -> tuple[dict[str,
     names = ",".join(t.name for t in matched)
     log.info("org tools active", extra={"owner": owner, "tools": names, "profile": profile})
     return env_overlay, tuple(argv), catalog.prompt_section(owner)
+
+
+# trace:v1 id=impl.worker-blank-org-tool-env work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
+def _blank_org_tool_env(settings: Settings) -> dict[str, str]:
+    """Mask every org tool's secret; the child otherwise inherits them from us.
+
+    A broken catalog raises: a port run must not start with the secrets exposed.
+    """
+    catalog = org_tools.load_catalog(settings.org_tools_file)
+    return {key: "" for tool in catalog.tools for key in tool.env}
 
 
 # trace:v1 id=impl.worker-org-tools-overlay work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
@@ -967,6 +977,16 @@ def _solution_injection(db: Database, issue: IssueInfo | None, directive: Direct
     return f"<past-solution>\nA previous run facing this wall left this note:\n\n{hit['body']}\n</past-solution>\n\n"
 
 
+# trace:v1 id=impl.worker-upstream-watch-match work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-T692W95P
+def _upstream_watch_match(inputs: TaskInputs) -> tuple[str, str] | None:
+    issue = inputs.issue
+    if issue is None:
+        return None
+    return upstream_watch.match_issue(
+        inputs.repo.full_name, issue.title, issue.author, inputs.settings.upstream_watch_repo.strip()
+    )
+
+
 # trace:v1 id=impl.worker-build-prompt work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
 def _build_prompt(
     task_kind: str,
@@ -988,6 +1008,11 @@ def _build_prompt(
         return renderer(repo=inputs.repo, release=inputs.release, workspace=inputs.workspace)
     if task_kind == "triage_issue":
         assert inputs.issue is not None
+        watch = _upstream_watch_match(inputs)
+        if watch is not None:
+            return persona.kickoff_upstream_port(
+                repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace, source=watch[0], head=watch[1]
+            )
         if resuming:
             return persona.resume_triage(repo=inputs.repo, issue=inputs.issue, workspace=inputs.workspace)
         if directive is not None:
@@ -1348,8 +1373,13 @@ def _run_rpc_blocking(
     # owner: forwarded secrets land in the omp child env (the MCP stdio
     # server inherits them), the profile isolates the generated mcp.json,
     # and the prompt section advertises the tools. Empty when unconfigured.
-    org_env, org_argv, org_prompt_section = _org_tool_launch(settings, inputs.repo.full_name)
+    # A port run reads untrusted upstream code: no third-party tools or secrets.
+    org_env, org_argv, org_prompt_section = (
+        ({}, (), "") if _upstream_watch_match(inputs) is not None else _org_tool_launch(settings, inputs.repo.full_name)
+    )
     rpc_env.update(org_env)
+    if _upstream_watch_match(inputs) is not None:
+        rpc_env.update(_blank_org_tool_env(settings))
     extra_args += org_argv
     log.info(
         "rpc_resume",
@@ -1763,7 +1793,8 @@ async def run_task(
         review_mode=review_mode,
         capabilities=capabilities,
         trigger=inputs.trigger,
-        impl_authorized=bool(directive is not None and directive.authorizes_impl),
+        impl_authorized=bool(directive is not None and directive.authorizes_impl)
+        or (task_kind == "triage_issue" and _upstream_watch_match(inputs) is not None),
         slot_uid=inputs.slot_uid,
         abort=AbortController(),
         release=release_binding,

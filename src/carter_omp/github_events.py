@@ -22,11 +22,12 @@ import logging
 import re
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from carter_omp.capabilities import POLICY_VERSION, Capability, capabilities_for
+from carter_omp import upstream_watch
+from carter_omp.capabilities import POLICY_VERSION, UPSTREAM_PORT_CAPABILITIES, Capability, capabilities_for
 from carter_omp.db import issue_key
 from carter_omp.pragmas import parse_pragmas
 
@@ -172,6 +173,8 @@ class TriggerPolicy:
     auto_followup_comments: bool = False
     allow_reviewer_bot_directives: bool = False
     release_sentinel: bool = False
+    # `owner/name` whose upstream-watch issues may self-trigger. Empty = off.
+    upstream_watch_repo: str = ""
 
 
 def verify_signature(secret: str, body: bytes, signature_header: str | None) -> bool:
@@ -361,6 +364,36 @@ def is_implementation_authorizer(
     return False
 
 
+# trace:v1 id=impl.upstream-watch-label work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
+def _is_upstream_watch_label(
+    event_type: str, payload: Mapping[str, Any], *, policy: TriggerPolicy, actor: Actor
+) -> bool:
+    """Whether the Actions bot put the trigger label on its own watch issue."""
+    if event_type != "issues" or payload.get("action") != "labeled" or not policy.label_triggers:
+        return False
+    if actor.id != upstream_watch.ACTIONS_BOT_ID or actor.login != upstream_watch.ACTIONS_BOT_LOGIN:
+        return False
+    label = payload.get("label")
+    if not isinstance(label, Mapping) or str(label.get("name") or "").casefold() != policy.trigger_label.casefold():
+        return False
+    issue = payload.get("issue")
+    if not isinstance(issue, Mapping) or "pull_request" in issue or issue.get("state") != "open":
+        return False
+    user = issue.get("user")
+    if not isinstance(user, Mapping) or user.get("id") != upstream_watch.ACTIONS_BOT_ID:
+        return False
+    names = {str(item.get("name")) for item in issue.get("labels") or [] if isinstance(item, Mapping)}
+    if upstream_watch.WATCH_LABEL not in names:
+        return False
+    match = upstream_watch.match_issue(
+        _repo_full_name(payload) or "",
+        str(issue.get("title") or ""),
+        str(user.get("login") or ""),
+        policy.upstream_watch_repo,
+    )
+    return match is not None
+
+
 # trace:v1 id=impl.authorize-event work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0
 def authorize_event(
     event_type: str,
@@ -403,6 +436,14 @@ def authorize_event(
         return AuthorizationDecision(authorized=False, reason="missing_sender")
     if actor.login == "ghost":
         return AuthorizationDecision(authorized=False, reason="ghost_sender")
+    if _is_upstream_watch_label(event_type, payload, policy=policy, actor=actor):
+        return AuthorizationDecision(
+            authorized=True,
+            reason="authorized_upstream_watch",
+            trigger_kind="label",
+            trigger_value=policy.trigger_label,
+            actor=actor,
+        )
     if actor.type == "Bot" and actor.id not in policy.authorized_user_ids:
         return AuthorizationDecision(authorized=False, reason="bot_event_ignored")
     if _login_matches_bot(actor.login, bot_login) and actor.id not in policy.authorized_user_ids:
@@ -840,7 +881,11 @@ def route_authorized_event(
         if not isinstance(number, int):
             return RouteDecision("skip", None, repo, None, "issue missing number")
         key = issue_key(repo, number)
-        return _queue("triage_issue", key, f"issues.{action}", issue_number=number)
+        decided = _queue("triage_issue", key, f"issues.{action}", issue_number=number)
+        if actor.id == upstream_watch.ACTIONS_BOT_ID and decided.trigger is not None:
+            trigger = replace(decided.trigger, capabilities=UPSTREAM_PORT_CAPABILITIES)
+            return replace(decided, trigger=trigger)
+        return decided
 
     if event_type == "pull_request" and action in ("labeled", "assigned"):
         pr = payload.get("pull_request") or {}

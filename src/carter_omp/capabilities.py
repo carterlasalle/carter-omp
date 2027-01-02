@@ -66,6 +66,13 @@ ISSUE_RUN_CAPABILITIES: frozenset[Capability] = frozenset(
     }
 )
 
+#: A self-triggered upstream port reads untrusted upstream code, so it cannot
+#: file issues here or in other repos.
+UPSTREAM_PORT_CAPABILITIES: frozenset[Capability] = ISSUE_RUN_CAPABILITIES - {
+    Capability.CREATE_ISSUE,
+    Capability.REPORT_UPSTREAM,
+}
+
 #: Own-PR follow-up may merge only through `gh_merge_pr`, whose host tool
 #: re-verifies human approval at head, checks, and review threads before calling
 #: GitHub's merge API.
@@ -155,6 +162,7 @@ __all__ = [
     "ISSUE_RUN_CAPABILITIES",
     "OWN_PR_FOLLOWUP_CAPABILITIES",
     "PR_REVIEW_CAPABILITIES",
+    "UPSTREAM_PORT_CAPABILITIES",
     "RELEASE_RUN_CAPABILITIES",
     "OMP_BUILTIN_TOOLS",
     "OMP_FORBIDDEN_BUILTINS",

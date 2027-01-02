@@ -21,6 +21,10 @@ carter-omp is extracted from the `python/robomp` implementation in the
 - omp-rpc reviewed through: `3f8bb10314a384db288cd724e52bcb93b590217c`
   (`can1357/oh-my-pi`, path `sdk/python/omp-rpc`)
 
+The watch labels its issue `carter-omp`, which starts a port run when
+`CARTER_OMP_UPSTREAM_WATCH_REPO` is set (see `docs/triggers.md`). It opens no new
+issue for a source while one is still open.
+
 When triaging a watch issue, review the whole range it names, port or record
 each commit below, then advance the matching line to the reviewed upstream HEAD.
 A review note alone does not move the baseline.

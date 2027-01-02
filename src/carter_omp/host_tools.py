@@ -23,7 +23,7 @@ from typing import Any, NoReturn, Protocol
 
 from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 
-from carter_omp import persona, verification
+from carter_omp import persona, upstream_watch, verification
 from carter_omp.capabilities import Capability
 from carter_omp.config import Settings
 from carter_omp.db import Database, IssueState, issue_key
@@ -2454,6 +2454,26 @@ def _build_push_branch(bindings: ToolBindings) -> HostTool[Any, Any]:
 
 
 # ---------- gh_open_pr ----------
+
+
+# trace:v1 id=impl.host-tools-label-upstream-port work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def _label_upstream_port_pr(bindings: ToolBindings, pr_number: int) -> None:
+    """Put the trigger label on a PR that ports an upstream-watch issue.
+
+    It starts nothing: the event's sender is this app, and bot senders are ignored.
+    """
+    settings, issue = bindings.settings, bindings.issue
+    if settings is None or issue is None:
+        return
+    repo = bindings.repo.full_name
+    if upstream_watch.match_issue(repo, issue.title, issue.author, settings.upstream_watch_repo.strip()) is None:
+        return
+    try:
+        _run_coro(bindings.loop, bindings.github.add_issue_labels(repo, pr_number, [settings.trigger_label]))
+    except Exception as exc:  # noqa: BLE001 — the PR is open; the label is cosmetic
+        log.warning("upstream port PR label failed", extra={"issue": bindings.issue_key, "err": str(exc)[:200]})
+
+
 # A real cause names code: `api/geo.py:120`, `web/src/state.ts`. A dismissal
 # ("expected telemetry") names nothing, which is exactly how a report gets
 # closed without anyone finding what fires it.
@@ -2571,6 +2591,7 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
                     extra={"issue": bindings.issue_key, "pr": pr.number, "err": str(exc)[:200]},
                 )
         needs_info_label_cleared = _remove_needs_info_label(bindings) if was_needs_info else False
+        _label_upstream_port_pr(bindings, pr.number)
         artifact = bindings.workspace.artifacts_dir / "pr.json"
         artifact.write_text(
             json.dumps(
