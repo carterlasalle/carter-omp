@@ -12,6 +12,32 @@ carter-omp is extracted from the `python/robomp` implementation in the
 - `omp-rpc` vendored from upstream `python/omp-rpc` at the same commit
   (see `vendor/omp-rpc`; upstream has no published `omp-rpc` PyPI release).
 
+## Upstream watch
+
+<!-- The two "reviewed through" lines are read by .github/workflows/upstream-watch.yml. -->
+
+- robomp reviewed through: `f14922969d4c8cd8cce7acd34132817a5d162132`
+  ([`stencil-hq/roboomp`](https://github.com/stencil-hq/roboomp), whole repository)
+- omp-rpc reviewed through: `3f8bb10314a384db288cd724e52bcb93b590217c`
+  (`can1357/oh-my-pi`, path `sdk/python/omp-rpc`)
+
+When triaging a watch issue, review the whole range it names, port or record
+each commit below, then advance the matching line to the reviewed upstream HEAD.
+A review note alone does not move the baseline.
+
+`python/robomp` moved to `stencil-hq/roboomp` in oh-my-pi `7aad50fb38`
+(2026-12-20) with its history rewritten, so hashes differ between the two
+repositories. The robomp baseline `f14922969d` is the rewritten form of
+oh-my-pi `80c3d4cb8c`, the last `python/robomp` change before the move and
+already ported. Everything after it is unreviewed, starting with the
+standalone-layout commit `cf764bf9f8`, which moved `src/*` to `src/robomp/*`.
+Port `src/robomp` → `src/carter_omp`, `tests` → `tests`, `web` → `web`.
+
+The omp-rpc baseline is the `v19.7.0` release, whose `sdk/python/omp-rpc` tree
+is identical to `vendor/omp-rpc` (synced together with the `OMP_VERSION` bump
+in carter-omp `5aa38b3`). Notes below that mention an `18.2.11` pin predate
+that bump.
+
 ## Files substantially copied
 
 - `src/carter_omp/*` from upstream `src/*` (renamed package `robomp` →
