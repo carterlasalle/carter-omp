@@ -99,7 +99,14 @@ jobs:
 
           # Closed issues count, so a dismissed notice is not reopened every
           # day. Listed by label, not searched: the search index lags.
-          gh issue list --label upstream-watch --state all --limit 1000 --json number,title > issues.json
+          gh issue list --label upstream-watch --state all --limit 1000 --json number,title,state > issues.json
+          # Each issue starts a port run from the same baseline, so a second one
+          # would port the same commits again. Wait for the open one to close.
+          OPEN=$(jq -r --arg p "Upstream $NAME changed (" 'map(select(.state == "OPEN" and (.title | startswith($p)) and (.title | contains("[range ")))) | .[0].number // empty' issues.json)
+          if [ -n "$OPEN" ]; then
+            echo "::notice::issue #$OPEN is still open for $NAME; nothing opened"
+            exit 0
+          fi
           EXISTING=$(jq -r --arg id "[range $RANGE_ID]" 'map(select(.title | endswith($id))) | .[0].number // empty' issues.json)
           if [ -n "$EXISTING" ]; then
             echo "issue #$EXISTING already tracks range $RANGE_ID"
@@ -141,4 +148,4 @@ jobs:
             exit 0
           fi
           gh issue create --title "Upstream $NAME changed ($HEAD_SHA) [range $RANGE_ID]" \
-            --label upstream-watch --body-file body.md
+            --label upstream-watch --label carter-omp --body-file body.md

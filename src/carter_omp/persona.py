@@ -360,6 +360,13 @@ def kickoff(
     )
 
 
+# trace:v1 id=impl.persona-upstream-port work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
+def kickoff_upstream_port(*, repo: RepoInfo, issue: IssueInfo, workspace: Workspace, source: str, head: str) -> str:
+    """Kickoff for an upstream-watch port; deliberately takes no issue text."""
+    scope = {"repo": repo, "issue": issue, "workspace": workspace, "source": source, "head": head}
+    return render(_load("kickoff_upstream_port.md"), scope)
+
+
 # trace:v1 id=impl.persona-kickoff-pr-review work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-9N23MPRP
 def kickoff_pr_review(*, repo: RepoInfo, pr: PullRequestInfo, workspace: Workspace, thread: tuple = ()) -> str:
     return render(

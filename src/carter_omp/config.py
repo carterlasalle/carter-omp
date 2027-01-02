@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     # queues work. `legacy` preserves the previous ambient routing for tests.
     trigger_mode: str = Field("strict", alias="CARTER_OMP_TRIGGER_MODE")
     trigger_label: str = Field("carter-omp", alias="CARTER_OMP_TRIGGER_LABEL")
+    # `owner/name` whose upstream-watch workflow may start a port run by itself.
+    upstream_watch_repo: str = Field("", alias="CARTER_OMP_UPSTREAM_WATCH_REPO")
     label_triggers: bool = Field(True, alias="CARTER_OMP_LABEL_TRIGGERS")
     mention_triggers: bool = Field(True, alias="CARTER_OMP_MENTION_TRIGGERS")
     # Assigning the bot itself is an explicit trigger, same gate as a label
@@ -206,6 +208,7 @@ class Settings(BaseSettings):
             authorized_user_ids=self.authorized_user_ids,
             label_triggers=self.label_triggers,
             trigger_label=self.trigger_label,
+            upstream_watch_repo=self.upstream_watch_repo.strip(),
             mention_triggers=self.mention_triggers,
             assign_triggers=self.assign_triggers,
             auto_issue_triage=self.auto_issue_triage,

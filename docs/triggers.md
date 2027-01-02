@@ -46,6 +46,28 @@ the bot consumes it (remove → `carter-omp:running` → terminal state label).
 Only `carter-omp` triggers. `carter-omp:running`, `carter-omp:done`,
 `carter-omp:needs-input`, `carter-omp:failed` are state indicators.
 
+## Upstream watch trigger
+<!-- trace:v1 id=doc.triggers-upstream-watch work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0 -->
+
+The one exception to "bot senders are ignored". Off unless
+`CARTER_OMP_UPSTREAM_WATCH_REPO=owner/name` is set. A `labeled` event queues a
+port run only if all of these hold:
+
+- the repository is that one (and passes the usual repo and installation checks);
+- the sender is `github-actions[bot]` (id `41898282`) and the label is the trigger label;
+- the issue is open, was opened by `github-actions[bot]`, is labeled
+  `upstream-watch`, and has the title the workflow generates.
+
+Do not add the Actions bot to `CARTER_OMP_AUTHORIZED_USER_IDS`: that would let any
+workflow trigger runs. Any workflow in that repository with `issues: write` shares
+this identity, so review new workflows with that in mind and keep the default
+workflow token read-only.
+
+The issue quotes upstream commit text, so the run's prompt includes neither its
+body nor its comments, and the run gets no org tools or their secrets and cannot
+file issues. It still reads upstream code and runs tests on what it ports: the
+PR review before merge is the real gate.
+
 ## Assign trigger
 <!-- trace:v1 id=doc.triggers-assign work=WORK-CO-Q8Z1HJJJ satisfies=REQ-CO-BKNZHMZ0 -->
 
