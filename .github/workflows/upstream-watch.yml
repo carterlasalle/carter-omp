@@ -15,6 +15,10 @@ jobs:
     permissions:
       contents: read
       issues: write
+    # Check-then-create is not atomic, so overlapping runs take turns.
+    concurrency:
+      group: upstream-watch-${{ matrix.name }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -31,6 +35,8 @@ jobs:
             required: sdk/python/omp-rpc/src/omp_rpc
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Open a tracking issue for unreviewed upstream commits
         env:
@@ -41,7 +47,10 @@ jobs:
           REQUIRED: ${{ matrix.required }}
         run: |
           set -euo pipefail
-          BASE=$(sed -nE "s/^- ${NAME} reviewed through: \`([0-9a-f]{40})\`.*/\1/p" docs/upstream.md)
+          baseline() {
+            sed -nE "s/^- ${NAME} reviewed through: \`([0-9a-f]{40})\`.*/\1/p" "$1"
+          }
+          BASE=$(baseline docs/upstream.md)
           if [[ ! "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::docs/upstream.md needs exactly one '${NAME} reviewed through' line"
             exit 1
@@ -51,7 +60,9 @@ jobs:
           # API cannot: it has no "since this commit" filter and pages silently.
           CLONE="$RUNNER_TEMP/upstream"
           git clone --quiet --filter=blob:none --no-checkout "https://github.com/$REPO.git" "$CLONE"
-          for path in $REQUIRED; do
+          read -ra REQUIRED_PATHS <<< "$REQUIRED"
+          read -ra WATCHED <<< "$PATHS"
+          for path in "${REQUIRED_PATHS[@]}"; do
             if ! git -C "$CLONE" cat-file -e "origin/HEAD:$path"; then
               echo "::error::$REPO no longer has $path; point upstream-watch at its new home"
               exit 1
@@ -62,25 +73,47 @@ jobs:
             exit 1
           fi
 
-          git -C "$CLONE" log --format='%H %s' "$BASE..origin/HEAD" -- $PATHS > commits.txt
+          # --full-history: by default a path-limited log drops whole side
+          # branches whose changes a merge did not keep. It also returns every
+          # pull request merge, so keep a merge only if it differs from all of
+          # its parents (a combined diff), such as a conflict resolution.
+          git -C "$CLONE" log --full-history --format='%H%x09%P%x09%s' "$BASE..origin/HEAD" -- "${WATCHED[@]}" > log.txt
+          : > commits.txt
+          while IFS=$'\t' read -r sha parents subject; do
+            if [[ "$parents" == *" "* ]]; then
+              own=$(git -C "$CLONE" diff-tree -c -r --name-only --no-commit-id "$sha" -- "${WATCHED[@]}")
+              [ -n "$own" ] || continue
+            fi
+            printf '%s %s\n' "$sha" "$subject" >> commits.txt
+          done < log.txt
           TOTAL=$(wc -l < commits.txt | tr -d ' ')
           if [ "$TOTAL" -eq 0 ]; then
             echo "no new $REPO commits since $BASE"
             exit 0
           fi
-          HEAD_SHA=$(sed -n '1s/ .*//p' commits.txt)
+          HEAD_SHA=$(git -C "$CLONE" rev-parse origin/HEAD)
 
-          # One issue per upstream HEAD. Closed ones count, so a dismissed
-          # notice is not reopened every day.
-          EXISTING=$(gh issue list --state all --search "$HEAD_SHA in:title" --json number --jq '.[0].number // empty')
+          # Identifies the set of unreviewed commits: unrelated upstream pushes
+          # leave it alone, any newly reachable watched commit changes it.
+          RANGE_ID=$(cut -d' ' -f1 commits.txt | sort | git hash-object --stdin | cut -c1-12)
+
+          # Closed issues count, so a dismissed notice is not reopened every
+          # day. Listed by label, not searched: the search index lags.
+          gh issue list --label upstream-watch --state all --limit 1000 --json number,title > issues.json
+          EXISTING=$(jq -r --arg id "[range $RANGE_ID]" 'map(select(.title | endswith($id))) | .[0].number // empty' issues.json)
           if [ -n "$EXISTING" ]; then
-            echo "issue #$EXISTING already tracks $HEAD_SHA"
+            echo "issue #$EXISTING already tracks range $RANGE_ID"
             exit 0
           fi
 
-          git -C "$CLONE" diff --name-only --no-renames "$BASE" "$HEAD_SHA" -- $PATHS > files.txt
-          # Upstream text is untrusted: it only ever reaches gh through a file,
-          # fenced so that it cannot mention people or link our issues.
+          git -C "$CLONE" diff --name-only --no-renames "$BASE" "$HEAD_SHA" -- "${WATCHED[@]}" > files.txt
+          # Upstream text is untrusted. An indented code block cannot be closed
+          # by its content, once carriage returns (also line breaks in Markdown)
+          # are gone. Capping lines and width keeps the body under GitHub's
+          # 65536-character limit.
+          quote() {
+            tr '\r' ' ' < "$1" | cut -c1-200 | sed -n '1,100s/^/    /p'
+          }
           {
             echo "\`$REPO\` has $TOTAL commit(s) not yet reviewed here."
             echo
@@ -89,14 +122,23 @@ jobs:
             echo "Compare: https://github.com/$REPO/compare/$BASE...$HEAD_SHA"
             echo
             echo "Commits, newest first (up to 100 shown):"
-            echo '~~~~text'
-            sed -n '1,100p' commits.txt
-            echo '~~~~'
+            echo
+            quote commits.txt
+            echo
             echo "Files changed (up to 100 shown):"
-            echo '~~~~text'
-            sed -n '1,100p' files.txt
-            echo '~~~~'
+            echo
+            quote files.txt
+            echo
             echo "To triage, follow \"Upstream watch\" in \`docs/upstream.md\`: review the whole range, port or record each commit, then advance the \`${NAME} reviewed through\` line."
           } > body.md
-          gh issue create --title "Upstream $NAME changed ($HEAD_SHA)" \
+
+          # The checkout is as old as the run. Do not report commits that were
+          # reviewed on this branch in the meantime; the next run recomputes.
+          gh api -X GET "repos/$GITHUB_REPOSITORY/contents/docs/upstream.md" \
+            -f ref="$GITHUB_REF_NAME" -H 'Accept: application/vnd.github.raw' > latest.md
+          if [ "$(baseline latest.md)" != "$BASE" ]; then
+            echo "::notice::the ${NAME} baseline changed during this run; no issue opened"
+            exit 0
+          fi
+          gh issue create --title "Upstream $NAME changed ($HEAD_SHA) [range $RANGE_ID]" \
             --label upstream-watch --body-file body.md
